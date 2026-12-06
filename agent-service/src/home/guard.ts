@@ -23,6 +23,8 @@ export function safetyDenied(id: string, entity?: HaEntity, device?: HaDevice, s
 }
 
 export type HomeAction = 'turn_on' | 'turn_off' | 'set_brightness' | 'set_color';
+const POWER_DOMAINS = new Set(['light', 'switch', 'fan', 'media_player']);
+export const supportsHomePowerDomain = (domain: string): boolean => POWER_DOMAINS.has(domain);
 export const HOME_COLORS = {
   red: [255, 0, 0], green: [0, 255, 0], blue: [0, 0, 255], yellow: [255, 255, 0],
   white: [255, 255, 255], purple: [128, 0, 128], orange: [255, 128, 0],
@@ -51,7 +53,7 @@ export function guardHome(id: string, action: string, value: unknown, state: Hom
   const a = state.attributes ?? {};
   if (a.entity_id !== undefined || domain === 'group') return 'unsupported_action';
   if (action === 'turn_on' || action === 'turn_off') {
-    if (!['light', 'switch', 'fan', 'media_player'].includes(domain)) return 'unsupported_action';
+    if (!supportsHomePowerDomain(domain)) return 'unsupported_action';
     if (value !== undefined) return 'invalid_action_data';
     if (domain === 'media_player' && !(Number(a.supported_features) & (action === 'turn_on' ? 128 : 256))) return 'unsupported_action';
     return { service: action, data: {}, matches: s => action === 'turn_on'

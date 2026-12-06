@@ -71,3 +71,35 @@ test('brightness and color normalize into scalar data; no arbitrary payload', as
   assert.equal((await dispatchHome('установи цвет маяка на синий', 'Зал', f.deps)).outcome, 'confirmed');
   assert.deepEqual(f.calls.map(([id, action, , value]) => [id, action, value]), [['light.pendant', 'set_brightness', 50], ['light.pendant', 'set_color', 'blue']]);
 });
+
+test('power commands ignore a same-device identify button, but never guess between two power targets', async () => {
+  const f = fixture();
+  const snapshot = {
+    areas: [{ area_id: 'outdoors', name: 'Улица' }],
+    devices: [{ id: 'decoration', name_by_user: 'Гирлянда', area_id: 'outdoors' }],
+    entities: [
+      { entity_id: 'light.decoration', device_id: 'decoration' },
+      { entity_id: 'button.identify', original_name: 'Идентификация', device_id: 'decoration' },
+      { entity_id: 'update.firmware', original_name: 'Обновление прошивки', device_id: 'decoration' },
+    ],
+  };
+  const states = [
+    { entity_id: 'light.decoration', state: 'off', attributes: { friendly_name: 'Гирлянда' } },
+    { entity_id: 'button.identify', state: 'unknown', attributes: { friendly_name: 'Гирлянда Идентификация', device_class: 'identify' } },
+  ];
+  const deps = { ...f.deps, catalog: async () => ({ catalog: snapshot, current: () => true }), states: async () => states };
+  for (const [phrase, action] of [['включи гирлянду', 'turn_on'], ['выключи гирлянду', 'turn_off']]) {
+    const r = await dispatchHome(phrase, 'Кабинет', deps);
+    assert.deepEqual([r.outcome, r.entity, r.action], ['confirmed', 'light.decoration', action]);
+  }
+  assert.deepEqual(f.calls.splice(0).map(([id, action]) => [id, action]), [['light.decoration', 'turn_on'], ['light.decoration', 'turn_off']]);
+  assert.equal((await dispatchHome('включи идентификацию', 'Кабинет', deps)).reason, 'unsupported_action');
+  snapshot.entities.push({ entity_id: 'switch.other', name: 'Другая розетка', aliases: ['Гирлянда'], area_id: 'outdoors' });
+  states.push({ entity_id: 'switch.other', state: 'off', attributes: {} });
+  for (const phrase of ['включи гирлянду', 'выключи гирлянду']) {
+    const r = await dispatchHome(phrase, 'Кабинет', deps);
+    assert.deepEqual([r.reason, r.execution], ['ambiguous_target', 'none']);
+    assert.deepEqual(r.choices.map(c => c.id), ['light.decoration', 'switch.other']);
+  }
+  assert.deepEqual(f.calls, []);
+});

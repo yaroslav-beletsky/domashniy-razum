@@ -1,7 +1,7 @@
 import type { HaArea, HaCatalog } from './ha.js';
 import { getHaHomeProvider } from './ha.js';
 import type { CatalogLease } from './catalog-sync.js';
-import { privateHomeQuestion, safetyDenied, type HomeAction } from './guard.js';
+import { privateHomeQuestion, safetyDenied, supportsHomePowerDomain, type HomeAction } from './guard.js';
 import type { HaEntityState } from './query.js';
 import type { HomeResult } from './types.js';
 import { operationId } from './ops.js';
@@ -223,11 +223,15 @@ export async function dispatchHome(text: string, stationRoom: string | null, dep
   if (!visible.length) return done(selected.length ? 'safety_denied' : 'not_found', 'denied');
   const typed = visible.filter(t => !(LIGHT.test(subject) || action === 'set_brightness' || action === 'set_color') || t.lamp);
   if (!typed.length) return done('target_type_mismatch', 'denied');
-  if (typed.length > 1) {
-    const choices = typed.filter(t => matchHomeLabel(typed, t.name, v => [v.name]).length === 1).slice(0, 3).map(t => ({ id: t.id, label: t.name }));
+  // Only domains that implement the requested power action can compete for it.
+  // Keep the live checks (including state and per-device capabilities) in the provider.
+  const eligible = action === 'turn_on' || action === 'turn_off' ? typed.filter(t => supportsHomePowerDomain(t.domain)) : typed;
+  if (!eligible.length) return done('unsupported_action', 'denied');
+  if (eligible.length > 1) {
+    const choices = eligible.filter(t => matchHomeLabel(eligible, t.name, v => [v.name]).length === 1).slice(0, 3).map(t => ({ id: t.id, label: t.name }));
     return done('ambiguous_target', 'clarification', choices.length > 1 ? { text: `Какую именно: ${choices.map(c => c.label).join(', ')}?`, choices } : {});
   }
-  const t = typed[0];
+  const t = eligible[0];
   const target = { entity: t.id, channel: t.channel };
   if (!command) return done('allowed', 'answered', { ...target, ...readVoice(t), execution: 'read' });
   if (action === 'unknown' || t.domain === 'cover') return done('unsupported_action', 'denied', target);
