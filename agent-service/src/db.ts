@@ -193,7 +193,10 @@ export function audit(
     // Keep valid JSON after truncation; never cut serialized secrets before redaction.
     let safeMeta = meta ? JSON.stringify(meta, (_key, value: unknown) =>
       typeof value === 'string' ? redactSecrets(value) : value) : null;
-    if (safeMeta && safeMeta.length > 4000) safeMeta = JSON.stringify({ traceId: meta?.traceId, truncated: true, summary: safeMeta.slice(0, 3200) });
+    if (safeMeta && safeMeta.length > 4000) safeMeta = JSON.stringify({
+      traceId: typeof meta?.traceId === 'string' ? redactSecrets(meta.traceId).slice(0, 128) : undefined,
+      truncated: true, summary: safeMeta.slice(0, 3200),
+    });
     insAudit.run(now(), stationId ?? null, agentId ?? null, event,
       safeMeta);
   } catch (e) {

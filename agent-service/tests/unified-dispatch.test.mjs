@@ -44,12 +44,16 @@ const catalog = {
     { entity_id: 'light.torsher', device_id: 'd1', name: 'Торшер' },
     { entity_id: 'light.nochnik', device_id: 'd2', name: 'Ночник' },
     { entity_id: 'switch.boiler', device_id: 'd3', name: 'Розетка котла' },
+    { entity_id: 'cover.window', area_id: 'office', name: 'Штора' },
+    { entity_id: 'sensor.temp', area_id: 'office', name: 'Термометр' },
   ],
 };
 const states = [
   { entity_id: 'light.torsher', state: 'off' },
   { entity_id: 'light.nochnik', state: 'off' },
   { entity_id: 'switch.boiler', state: 'off' },
+  { entity_id: 'cover.window', state: 'closed' },
+  { entity_id: 'sensor.temp', state: '0', attributes: {device_class: 'temperature', unit_of_measurement: '°C'} },
 ];
 
 const calls = [];
@@ -197,10 +201,23 @@ test('presence and coordinates never reach brain; general uses only current user
     for (const q of ['Почему небо голубое?', 'А вечером?']) {
       const r = await post(port, office, q);
       assert.equal(r.body.choices[0].message.content, 'Ответ мозга');
+      assert.equal(lastAudit('dispatch.turn','192.168.88.48-5555').route,'brain');
       assert.deepEqual(lastGateway.body.messages, [{ role: 'user', content: q }]);
       assert.equal(lastGateway.headers['x-openclaw-session-key'], 'agent:brain:stations');
     }
   });
+});
+
+test('light, cover and temperature readings use fast without writes or brain', async () => {
+  const before = [calls.length, ocCalls];
+  await withApp(async port => {
+    for (const [q, text] of [['Горит ли торшер?', 'Свет не горит.'], ['Закрыта ли штора?', 'закрыто.'], ['Какая температура?', '0 градусов по Цельсию.']]) {
+      const r = await post(port, office, q);
+      assert.equal(r.body.choices[0].message.content, text);
+      assert.equal(lastAudit('dispatch.turn','192.168.88.48-5555').route,'fast');
+    }
+  });
+  assert.deepEqual([calls.length, ocCalls], before);
 });
 
 test('музыка идёт явным сервисным интентом, свет не трогает', async () => {

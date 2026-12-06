@@ -18,7 +18,7 @@ writeFileSync(tokenFile, 'fake-test-token', { mode: 0o600 });
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 const entity = 'light.test';
 const allow = { domains: ['light'], services: ['light.turn_on', 'light.turn_off'], entities: [entity] };
-function fixture(mode = 'success', stationMode = () => 'live', attributes = {}) {
+function fixture(mode = 'success', stationMode = () => 'live', attributes = {}, budgetMs = 60) {
   let sends = 0, connects = 0, reads = 0;
   const denials = [];
   const stages = [], payloads = [];
@@ -49,7 +49,7 @@ function fixture(mode = 'success', stationMode = () => 'live', attributes = {}) 
       queueMicrotask(() => this.message({ type: 'result', id: m.id, success: true, result }));
     }
   }
-  const p = new HaHomeProvider({ url: 'http://ha.invalid:8123', tokenFile, budgetMs: 60, reconnectMs: 2, allow, stationMode,
+  const p = new HaHomeProvider({ url: 'http://ha.invalid:8123', tokenFile, budgetMs, reconnectMs: 2, allow, stationMode,
     auditStationDenial: (id, { reason, execution }) => denials.push({ id, reason, execution }),
     auditStage: (_id, stage) => stages.push(stage),
     socket: url => { assert.equal(url, 'ws://ha.invalid:8123/api/websocket'); connects++; const s = new Socket(); sockets.push(s); queueMicrotask(() => s.message({ type: 'auth_required' })); return s; },
@@ -61,7 +61,7 @@ function fixture(mode = 'success', stationMode = () => 'live', attributes = {}) 
   return { p, denials, stages, payloads, sockets, count: () => sends, connects: () => connects, reads: () => reads, on: () => { baseline = 'on'; } };
 }
 test('shadow and dry_run do not write; shadow can still read state', async () => {
-  const f = fixture('success', id => id === 1 ? 'shadow' : 'dry_run');
+  const f = fixture('success', id => id === 1 ? 'shadow' : 'dry_run', {}, 500);
   try {
     for (const id of [1, 2]) {
       const { outcome, reason, execution } = await f.p.call(entity, 'turn_on', {}, `trial-${id}`, id);
@@ -113,12 +113,20 @@ test('both legacy home tools are absent even with wildcard or stale explicit per
   }
 });
 test('Alfred station write cannot fall back to local or Yandex for an unmapped device', async () => {
+  const audits = [];
   const ex = new AlfredLiveExecutor({
     local: { handles: () => assert.fail('local fallback consulted') },
     action: async () => assert.fail('cloud write attempted'),
+    auditFn: (event,meta) => audits.push({event,meta}),
   });
-  const result = await ex.execute({ deviceId: 'unmapped-fixture', action: 'turn_on', stationId: 1 });
-  assert.equal(result.outcome, 'rejected');
+  for (const [stationId,id] of [[1,'from-station'],[undefined,'direct']]) {
+    const result = await ex.execute({ deviceId: 'unmapped-fixture', action: 'turn_on', stationId, operation_id:id });
+    assert.equal(result.outcome, 'rejected');
+    assert.equal(result.reason, 'not_found');
+    assert.equal(audits.at(-1).event,'alfred.live');
+    assert.equal(audits.at(-1).meta.operation_id,id);
+    assert.equal(audits.at(-1).meta.reason_code,'not_found');
+  }
 });
 test('all four actions recheck mode; redelivery returns the original result, never sends', async () => {
   for (const [action, value] of [['turn_on', undefined], ['turn_off', undefined], ['set_brightness', 50], ['set_color', 'blue']]) {
@@ -165,6 +173,15 @@ test('HS lamps confirm from their active color attribute, not stale RGB or on al
   assert.equal(observed({ hs_color: [240, 100] }), true);
   assert.equal(observed({ hs_color: [0, 100], rgb_color: [0, 0, 255] }), false);
   assert.equal(observed({}), false);
+});
+test('power-only lamp refuses brightness and color without sending a substitute action', async () => {
+  const f = fixture('success', () => 'live', {supported_color_modes: ['onoff']});
+  try {
+    for (const [action,value] of [['set_brightness',50],['set_color','blue']]) {
+      assert.equal((await f.p.call(entity,action,value,`unsupported-${action}`,1)).reason,'unsupported_action');
+    }
+    assert.equal(f.count(),0);
+  } finally {f.p.close();}
 });
 test('provider itself refuses both reads and writes for protected parent metadata', async () => {
   const f = fixture();

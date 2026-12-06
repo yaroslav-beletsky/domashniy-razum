@@ -299,8 +299,8 @@ test('live: фиксированные строки — точные, корот
   assert.equal(LIVE_TEXT.turnedOff, 'Выключила');
   assert.equal(LIVE_TEXT.alreadyOn, 'Уже горит');
   assert.equal(LIVE_TEXT.alreadyOff, 'Уже выключена');
-  assert.equal(LIVE_TEXT.unconfirmedOn, 'Команду отправила, но результат не подтверждён.');
-  assert.equal(LIVE_TEXT.unconfirmedOff, 'Команду отправила, но результат не подтверждён.');
+  assert.equal(LIVE_TEXT.unconfirmedOn, 'Не уверена, что включилась');
+  assert.equal(LIVE_TEXT.unconfirmedOff, 'Не уверена, что выключилась');
   assert.equal(LIVE_TEXT.unavailable, 'Лампа не отвечает');
   assert.equal(LIVE_TEXT.clarify, 'В какой комнате?');
   assert.equal(LIVE_TEXT.noTarget, 'Такой лампы нет');

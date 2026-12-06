@@ -12,6 +12,7 @@ process.env.TEST_SECRET_KEY='literal-value-hidden';
 const {redactSecrets,formatAlert,MaxNotifier,signature,sendMax}=await import('../dist/notify/max.js');
 const {config}=await import('../dist/config.js');
 const {db,audit}=await import('../dist/db.js');
+const {auditVoiceTurn}=await import('../dist/voice/turn-audit.js');
 const {runAgent}=await import('../dist/loop/runner.js');
 const {BUILTIN_STATION_VOLUME}=await import('../dist/mcp/builtins.js');
 test('redaction, safe truncation and signatures',()=>{
@@ -44,11 +45,28 @@ test('config-only secrets are redacted before audit truncation',()=>{
   const values=fields.map(k=>config[k]);
   const input=values.join(' ');
   for(const value of values) assert.ok(!redactSecrets(input).includes(value));
-  audit('redaction.test',{error:input,padding:'x'.repeat(5000)});
+  audit('redaction.test',{traceId:values[0],error:input,padding:'x'.repeat(5000)});
   const {meta}=db.prepare("SELECT meta FROM audit WHERE event='redaction.test' ORDER BY id DESC LIMIT 1").get();
   assert.ok(meta.length<=4000);
+  assert.equal(JSON.parse(meta).traceId,'[REDACTED]');
   for(const value of values) assert.ok(!meta.includes(value));
  } finally {fields.forEach((k,i)=>config[k]=saved[i]);}
+});
+test('voice journal and direct audit keep both texts but never persist their secrets',()=>{
+ const saved=config.haToken;
+ const secret='fixture-quoted"value\\private';
+ config.haToken=secret;
+ try {
+  const heard=`Привет ${secret}`, answer=`Ответ ${secret}`;
+  auditVoiceTurn({station:{id:912,device:'audit-fixture'}, heard, answer, outcome:'answered', route:'fast',ms:5});
+  audit('audit.turn.fixture',{user_text:heard,reply_text:answer},912);
+  const rows=db.prepare('SELECT event,meta FROM audit WHERE station_id=? ORDER BY id').all(912);
+  assert.deepEqual(rows.map(row=>row.event),['voice.asr','voice.final','audit.turn.fixture']);
+  const [asr, final, direct]=rows.map(({meta})=>JSON.parse(meta));
+  assert.equal(asr.text,'Привет [REDACTED]');
+  assert.equal(final.text,'Ответ [REDACTED]');
+  assert.deepEqual(direct,{user_text:asr.text,reply_text:final.text});
+ } finally {config.haToken=saved;}
 });
 test('MAX uses explicit user or chat recipient and redacts both',async()=>{
  const saved={maxBotToken:config.maxBotToken,maxChatId:config.maxChatId,maxUserId:config.maxUserId};
