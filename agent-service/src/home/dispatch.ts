@@ -59,7 +59,7 @@ export function parseHomeRead(text: string): Read | null {
 
 const NON_LIGHT = /(?:^| )(?:вент[ие]лятор[а-я]*|вытяж[а-я]*|штор[а-я]*|жалюзи|кондиционер[а-я]*|нагревател[а-я]*|fan|fans|exhaust|blower|curtains?|blinds?|motor)(?= |$)/;
 type Target = { id: string; domain: string; name: string; labels: string[]; area: string | null; state?: HaEntityState; hidden: boolean; channel: string | null; lamp: boolean };
-export function catalogTargets(catalog: HaCatalog, states: HaEntityState[]): Target[] {
+export function catalogTargets(catalog: HaCatalog, states: HaEntityState[], access: 'read' | 'write' = 'write'): Target[] {
   const devices = new Map(catalog.devices.map(d => [d.id, d]));
   const byId = new Map(states.map(s => [s.entity_id, s]));
   const counts = new Map<string, number>();
@@ -77,7 +77,7 @@ export function catalogTargets(catalog: HaCatalog, states: HaEntityState[]): Tar
       !multi && parent, typeof friendly === 'string' && (!multi || !parent || norm(friendly) !== norm(parent)) && friendly, slug];
     const names = [...new Set(labels.filter((v): v is string => typeof v === 'string' && !!norm(v) && (!multi || !parent || norm(v) !== norm(parent))))];
     return [{ id: e.entity_id, domain, name: names[0] ?? slug, labels: names, area: e.area_id || device?.area_id || null, state,
-      hidden: !!(e.device_id && !device) || safetyDenied(e.entity_id, e, device, state), channel: multi ? own || slug : null,
+      hidden: !!(e.device_id && !device) || safetyDenied(e.entity_id, e, device, state, access), channel: multi ? own || slug : null,
       lamp: domain === 'light' && ![...names, parent ?? ''].some(name => NON_LIGHT.test(norm(name))) && state?.attributes?.entity_id === undefined }];
   });
 }
@@ -144,7 +144,7 @@ export async function dispatchHome(text: string, stationRoom: string | null, dep
   let catalog: HaCatalog, states: HaEntityState[];
   try { [catalog, states] = await Promise.all([deps.catalog(), deps.states()]); }
   catch { return done('ha_unavailable', command ? 'not_sent' : 'failed'); }
-  const allTargets = catalogTargets(catalog, states);
+  const allTargets = catalogTargets(catalog, states, command ? 'write' : 'read');
   const fullName = matchHomeLabel(allTargets, raw, t => t.labels);
   const scope = fullName.length ? { subject: raw, hits: [], explicit: false } : homeScope(catalog.areas, raw);
   if (scope.explicit && scope.hits.length !== 1) return done(scope.hits.length ? 'ambiguous_target' : 'not_found', scope.hits.length ? 'clarification' : 'denied');

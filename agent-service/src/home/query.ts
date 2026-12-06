@@ -288,7 +288,7 @@ export class HomeQuery {
     for (const id of ids) {
       const device = reg.get(id)?.device;
       const entity = entities.get(id);
-      if ((entity?.device_id && !device) || safetyDenied(id, entity, device, stateById.get(id))) continue;
+      if ((entity?.device_id && !device) || safetyDenied(id, entity, device, stateById.get(id), 'read')) continue;
       // Имя устройства совпало («климат») — показываем все его сущности, иначе только совпавшие по имени.
       const deviceHit = Boolean(q && device && norm(deviceName(device)).includes(q));
       if (!inArea(id) || !(deviceHit ? entityOk(id) && listed(id) : entityWanted(id))) continue;
@@ -323,7 +323,7 @@ export class HomeQuery {
     let rows = buildRows(states.filter(s => {
       const entity = entities.get(s.entity_id);
       const device = reg.get(s.entity_id)?.device;
-      return !(entity?.device_id && !device) && !safetyDenied(s.entity_id, entity, device, s);
+      return !(entity?.device_id && !device) && !safetyDenied(s.entity_id, entity, device, s, 'read');
     }), areas, reg);
     // Без имени диагностика и настройка (lqi/rssi, батарея) в выдачу не попадают —
     // как в списке устройств; по имени они находятся.

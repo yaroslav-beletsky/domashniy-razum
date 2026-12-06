@@ -16,6 +16,7 @@ const { db } = await import('../dist/db.js');
 const { hashStationKey } = await import('../dist/auth.js');
 const { _setYandexServiceDepsForTests } = await import('../dist/lanes/yandex-service.js');
 const { getHaHomeProvider } = await import('../dist/home/ha.js');
+const { guardHome } = await import('../dist/home/guard.js');
 
 db.prepare(
   "insert into agents(slug,system_prompt,model,tools_enabled,max_rounds,budget_ms,max_tokens,memory_turns,created_at,updated_at) values('home','','mock','[]',3,12000,250,1,0,0)",
@@ -208,7 +209,7 @@ test('presence and coordinates never reach brain; general uses only current user
   });
 });
 
-test('light, cover and temperature readings use fast without writes or brain', async () => {
+test('household readings and climate telemetry use fast; privacy and equipment controls stay blocked', async () => {
   const before = [calls.length, ocCalls];
   await withApp(async port => {
     for (const [q, text] of [['Горит ли торшер?', 'Свет не горит.'], ['Закрыта ли штора?', 'закрыто.'], ['Какая температура?', '0 градусов по Цельсию.']]) {
@@ -216,6 +217,59 @@ test('light, cover and temperature readings use fast without writes or brain', a
       assert.equal(r.body.choices[0].message.content, text);
       assert.equal(lastAudit('dispatch.turn','192.168.88.48-5555').route,'fast');
     }
+    const snapshot = {
+      areas: ['Кабинет', 'Спальня', 'Гостиная'].map((name, i) => ({ area_id: `room${i}`, name })),
+      devices: [0, 1, 2].map(i => ({ id: `climate${i}`, area_id: `room${i}`, name: 'LUMI', name_by_user: 'Датчик климата' })),
+      entities: [],
+    };
+    const samples = [], checks = [];
+    const add = (entity_id, name, device_id, state, attributes) => {
+      snapshot.entities.push({ entity_id, name, device_id });
+      samples.push({ entity_id, state, attributes });
+    };
+    for (const [i, room] of ['кабинете', 'спальне', 'гостиной'].entries()) {
+      for (const [kind, name, value, unit, answer] of [
+        ['temperature', 'Температура', '21', '°C', '21 градус по Цельсию.'],
+        ['humidity', 'Влажность', '45', '%', '45 %.'],
+        ['pressure', 'Давление', '755', 'мм рт. ст', '755 мм рт. ст.'],
+      ]) {
+        const id = `sensor.thermostat_${i}_${kind}`;
+        add(id, `${name} котла`, `climate${i}`, value, { device_class: kind, friendly_name: `Датчик климата ${name}`, unit_of_measurement: unit });
+        checks.push([`${kind === 'pressure' ? 'Какое' : 'Какая'} ${name.toLowerCase()} в ${room}?`, id, answer]);
+      }
+    }
+    add('sensor.battery', 'Батарейка', 'climate0', '89', { device_class: 'battery', unit_of_measurement: '%' });
+    add('sensor.signal', 'Уровень сигнала', 'climate0', '120', { friendly_name: 'Датчик климата Уровень сигнала', unit_of_measurement: 'lqi' });
+    checks.push(['Статус батарейка', 'sensor.battery', '89 %.'], ['Показания уровень сигнала', 'sensor.signal', '120 lqi.']);
+    snapshot.devices.push({ id: 'car', name_by_user: 'Машина' }, { id: 'phone', model: 'iPhone 16' }, { id: 'router', manufacturer: 'MikroTik' });
+    for (const [i, parent] of ['car', 'phone', 'router', 'climate0', 'climate0', 'climate0'].entries()) {
+      const id = `sensor.${['probe_a', 'probe_b', 'probe_c', 'presence_flag', 'coordinates_flag', 'probe_f'][i]}`;
+      add(id, `Точка ${i}`, parent, '26', { device_class: 'temperature', ...(i === 5 ? { latitude: 0 } : {}) });
+    }
+    add('climate.heating', 'Блок Альфа', 'climate0', 'off');
+    add('switch.heating', 'Выключатель Бета', 'climate0', 'off');
+    add('light.gamma', 'Лампа Гамма', 'climate0', 'off');
+    const saved = [ha.readCatalog, ha.restGet];
+    ha.readCatalog = async () => snapshot;
+    ha.restGet = async () => samples;
+    try {
+      for (const [q, entity, answer] of checks) {
+        const r = await post(port, office, q);
+        assert.equal(r.status, 200, q);
+        assert.equal(r.body.choices[0].message.content, answer, q);
+        const a = lastAudit('dispatch.turn', '192.168.88.48-5555');
+        assert.deepEqual([a.route, a.outcome, a.entity_id], ['fast', 'answered', entity], q);
+      }
+      for (const q of [...Array.from({ length: 6 }, (_, i) => `Статус точка ${i}`),
+        'Статус блок альфа', 'Статус выключатель бета', 'Включи блок альфа', 'Включи выключатель бета', 'Включи лампу гамма']) {
+        await post(port, office, q);
+        const a = lastAudit('dispatch.turn', '192.168.88.48-5555');
+        assert.deepEqual([a.route, a.reason_code, a.entity_id, a.execution], ['fast', 'safety_denied', null, 'none'], q);
+      }
+      for (const id of ['climate.heating', 'switch.heating', 'light.gamma']) {
+        assert.equal(guardHome(id, 'turn_on', undefined, { state: 'off' }, undefined, snapshot.devices[0]), 'safety_denied', id);
+      }
+    } finally { [ha.readCatalog, ha.restGet] = saved; }
   });
   assert.deepEqual([calls.length, ocCalls], before);
 });

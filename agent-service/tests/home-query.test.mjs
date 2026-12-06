@@ -444,16 +444,19 @@ test('home.query hides metadata and state of protected parents and private entit
     st('sensor.vehicle_temp', '28', { friendly_name: '车内温度', device_class: 'temperature' }),
     st('sensor.coordinate', 'unknown', { latitude: 1, longitude: 2 }),
     st('binary_sensor.presence', 'on', { device_class: 'presence' }),
+    st('sensor.boiler_battery', '89', { friendly_name: 'Термостат батарейка', device_class: 'battery' }),
   ];
   const q = new HomeQuery({
     requireCatalog: true,
     states: async () => rows,
-    catalog: async () => ({ areas: [], devices: [{ id: 'a', name: 'Машина' }, { id: 'b', name: 'Розетка' }], entities: rows.map((r, i) => ({ entity_id: r.entity_id, device_id: i === 0 || i === 2 ? 'a' : 'b' })) }),
+    catalog: async () => ({ areas: [], devices: [{ id: 'a', name: 'Машина' }, { id: 'b', name: 'Розетка' }, { id: 'c', name: 'Термостат' }], entities: rows.map((r, i) => ({ entity_id: r.entity_id, device_id: i === 0 || i === 2 ? 'a' : i === 5 ? 'c' : 'b' })) }),
   });
   const state = await q.run({ what: 'state', name: '开关' }, 1000);
   assert.deepEqual(state.summary.entities, ['switch.house_load']);
+  const telemetry = await q.run({ what: 'state', name: 'батарейка' }, 1000);
+  assert.deepEqual(telemetry.summary.entities, ['sensor.boiler_battery']);
   const listed = await q.run({ what: 'devices' }, 1000);
-  assert.deepEqual(JSON.parse(listed.text).devices.flatMap(d => d.entities.map(e => e.entity_id)), ['switch.house_load']);
+  assert.deepEqual(JSON.parse(listed.text).devices.flatMap(d => d.entities.map(e => e.entity_id)).sort(), ['sensor.boiler_battery', 'switch.house_load']);
   assert.doesNotMatch(listed.text, /Машина|vehicle|coordinate|presence/);
 });
 

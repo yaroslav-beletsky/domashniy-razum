@@ -5,15 +5,21 @@ const DENIED_DOMAINS = new Set(['lock', 'alarm_control_panel', 'siren', 'climate
 const DENIED_CLASSES = new Set(['lock', 'alarm', 'garage', 'garage_door', 'heat', 'router', 'vehicle', 'presence', 'occupancy']);
 const PRIVATE_STATE = /(?:^|[^\p{L}\p{N}])(?:presence|occupancy|latitude|longitude|location|coordinates?|присутств\p{L}*|координат\p{L}*|местоположени\p{L}*|геолокаци\p{L}*|широт\p{L}*|долгот\p{L}*)(?=$|[^\p{L}\p{N}])/iu;
 export const privateHomeQuestion = (text: string): boolean => PRIVATE_STATE.test(text) || /(?:\bwho is home\b|(?:кто|есть ли кто)(?:\s+сейчас)?\s+дома|дома\s+ли\s+\p{L}|где\s+(?:сейчас\s+)?(?:я|мы|он|она|человек|ребенок|ребёнок)(?=$|[^\p{L}\p{N}])|\b(?:person|device_tracker|camera|image|alarm_control_panel|lock|notify)\.[a-z0-9_]+)/iu.test(text);
-const DENIED_NAMES = /(?:^|[^\p{L}\p{N}])(?:lock|alarm|siren|garage|vehicle|car|boiler|heater|heating|hvac|thermostat|router|network|reboot|restart|update|automation|script|scene|зам[оы]к\p{L}*|замк\p{L}*|сигнализац\p{L}*|тревог\p{L}*|сирен\p{L}*|гараж\p{L}*|автомобил\p{L}*|кот[её]л\p{L}*|котл\p{L}*|обогрев\p{L}*|отоплен\p{L}*|климат\p{L}*|кондиционер\p{L}*|термостат\p{L}*|роутер\p{L}*|маршрутизатор\p{L}*|сетев\p{L}*|перезагруз\p{L}*|обновлен\p{L}*|автоматизац\p{L}*|скрипт\p{L}*|сцен[ауы]\p{L}*)(?=$|[^\p{L}\p{N}])/iu;
+const DENIED_NAMES = /(?:^|[^\p{L}\p{N}])(?:lock|alarm|siren|garage|vehicle|car|router|network|reboot|restart|update|automation|script|scene|зам[оы]к\p{L}*|замк\p{L}*|сигнализац\p{L}*|тревог\p{L}*|сирен\p{L}*|гараж\p{L}*|автомобил\p{L}*|роутер\p{L}*|маршрутизатор\p{L}*|сетев\p{L}*|перезагруз\p{L}*|обновлен\p{L}*|автоматизац\p{L}*|скрипт\p{L}*|сцен[ауы]\p{L}*)(?=$|[^\p{L}\p{N}])/iu;
+const EQUIPMENT_NAMES = /(?:^|[^\p{L}\p{N}])(?:boiler|heater|heating|hvac|thermostat|кот[её]л\p{L}*|котл\p{L}*|обогрев\p{L}*|отоплен\p{L}*|климат\p{L}*|кондиционер\p{L}*|термостат\p{L}*)(?=$|[^\p{L}\p{N}])/iu;
+const SENSOR_PRIVATE_NAMES = /(?:^|[^\p{L}\p{N}])(?:person|device[_ -]tracker|camera\p{L}*|image|alarm[_ -]control[_ -]panel|notify|locks?|alarms?|vehicles?|cars?|routers?|mikrotik|iphone\p{L}*|ipad\p{L}*|pixel|(?:smart)?phones?|телефон\p{L}*|смартфон\p{L}*|айфон\p{L}*|камер\p{L}*)(?=$|[^\p{L}\p{N}])/iu;
 
 /** Fixed safety veto. Missing purpose is not in itself a veto. */
-export function safetyDenied(id: string, entity?: HaEntity, device?: HaDevice, state?: { attributes?: Record<string, unknown> }): boolean {
+export function safetyDenied(id: string, entity?: HaEntity, device?: HaDevice, state?: { attributes?: Record<string, unknown> }, access: 'read' | 'write' = 'write'): boolean {
   const domain = id.split('.')[0];
+  const telemetry = access === 'read' && domain === 'sensor';
   return DENIED_DOMAINS.has(domain) || !!state?.attributes && ('latitude' in state.attributes || 'longitude' in state.attributes) ||
-    [entity?.device_class, entity?.original_device_class, device?.device_class, state?.attributes?.device_class].some(c => typeof c === 'string' && DENIED_CLASSES.has(c.toLowerCase())) ||
+    [entity?.device_class, entity?.original_device_class, device?.device_class, state?.attributes?.device_class].some(c => typeof c === 'string' &&
+      (DENIED_CLASSES.has(c.toLowerCase()) || telemetry && SENSOR_PRIVATE_NAMES.test(c))) ||
     [id.split('.').slice(1).join('.'), entity?.name, entity?.original_name, ...(entity?.aliases ?? []), device?.name, device?.name_by_user,
-      device?.model, device?.manufacturer, state?.attributes?.friendly_name].some(n => typeof n === 'string' && (DENIED_NAMES.test(n) || PRIVATE_STATE.test(n) || /(?:^|[^\p{L}\p{N}])машин[аыуе](?=$|[^\p{L}\p{N}])/iu.test(n)));
+      device?.model, device?.manufacturer, state?.attributes?.friendly_name].some(n => typeof n === 'string' &&
+      (DENIED_NAMES.test(n) || PRIVATE_STATE.test(n) || /(?:^|[^\p{L}\p{N}])машин[аыуе](?=$|[^\p{L}\p{N}])/iu.test(n) ||
+        (telemetry ? SENSOR_PRIVATE_NAMES : EQUIPMENT_NAMES).test(n)));
 }
 
 export type HomeAction = 'turn_on' | 'turn_off' | 'set_brightness' | 'set_color';

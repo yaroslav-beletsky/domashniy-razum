@@ -128,12 +128,12 @@ export class HaHomeProvider implements HomeProvider {
     this.retry.unref();
   }
   async readState(entityId: string): Promise<HomeState | null> {
-    if (!/^[a-z_]+\.[a-z0-9_]+$/.test(entityId) || safetyDenied(entityId)) return null;
+    if (!/^[a-z_]+\.[a-z0-9_]+$/.test(entityId) || safetyDenied(entityId, undefined, undefined, undefined, 'read')) return null;
     const catalog = await this.readCatalog().catch(() => null);
     if (!catalog) return null;
     const { entity, device } = homeMetadata(catalog, entityId);
-    if ((entity?.device_id && !device) || safetyDenied(entityId, entity, device)) return null;
-    const checked = (state?: HomeState) => state?.entity_id === entityId && !safetyDenied(entityId, entity, device, state) ? state : null;
+    if ((entity?.device_id && !device) || safetyDenied(entityId, entity, device, undefined, 'read')) return null;
+    const checked = (state?: HomeState) => state?.entity_id === entityId && !safetyDenied(entityId, entity, device, state, 'read') ? state : null;
     try {
       await this.connect();
       const states = await this.request({ type: 'get_states' }) as HomeState[];
