@@ -1,0 +1,74 @@
+[
+  {
+    "camera_id": "nvr-1",
+    "recorder_id": "nvr",
+    "channel": 1,
+    "room_id": null,
+    "label": "канал 1",
+    "aliases": [],
+    "primary": false
+  },
+  {
+    "camera_id": "nvr-2",
+    "recorder_id": "nvr",
+    "channel": 2,
+    "room_id": null,
+    "label": "канал 2",
+    "aliases": [],
+    "primary": false
+  },
+  {
+    "camera_id": "nvr-3",
+    "recorder_id": "nvr",
+    "channel": 3,
+    "room_id": null,
+    "label": "канал 3",
+    "aliases": [],
+    "primary": false
+  },
+  {
+    "camera_id": "nvr-4",
+    "recorder_id": "nvr",
+    "channel": 4,
+    "room_id": null,
+    "label": "канал 4",
+    "aliases": [],
+    "primary": false
+  },
+  {
+    "camera_id": "nvr-5",
+    "recorder_id": "nvr",
+    "channel": 5,
+    "room_id": null,
+    "label": "канал 5",
+    "aliases": [],
+    "primary": false
+  },
+  {
+    "camera_id": "nvr-6",
+    "recorder_id": "nvr",
+    "channel": 6,
+    "room_id": null,
+    "label": "канал 6",
+    "aliases": [],
+    "primary": false
+  },
+  {
+    "camera_id": "nvr-7",
+    "recorder_id": "nvr",
+    "channel": 7,
+    "room_id": null,
+    "label": "канал 7",
+    "aliases": [],
+    "primary": false
+  },
+  {
+    "camera_id": "nvr-8",
+    "recorder_id": "nvr",
+    "channel": 8,
+    "room_id": null,
+    "label": "канал 8",
+    "aliases": [],
+    "primary": false
+  }
+]

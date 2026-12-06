@@ -1,0 +1,13 @@
+{
+  "domain": "station_llm",
+  "name": "Станции",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["http"],
+  "documentation": "https://github.com/home/station-llm",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/home/station-llm/issues",
+  "requirements": [],
+  "version": "0.5.0"
+}

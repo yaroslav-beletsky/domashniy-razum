@@ -1,0 +1,109 @@
+# station-llm staging на 192.168.88.35.
+# Изолированная сеть station-llm, порты только localhost. Не cutover.
+# Чужую docker-сеть home и сервисы хоста не использует.
+
+name: station-llm-staging
+
+services:
+  agent:
+    build:
+      context: ./src/agent-service
+      dockerfile: ../../docker/agent.Dockerfile
+    image: station-llm-staging-agent:local
+    container_name: station-llm-staging-agent
+    env_file:
+      - ./secrets/agent/mcp.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "4110"
+      TZ: Europe/Moscow
+      NODE_OPTIONS: "--dns-result-order=ipv4first --no-network-family-autoselection"
+      LITELLM_BASE_URL: http://192.168.88.207:4000/v1
+      AGENT_SECRETS_DIR: /app/secrets/agent
+      AGENT_DB_PATH: /app/secrets/agent/agent.db
+      AGENT_SECRETS_FILE: /app/secrets/agent/mcp.env
+      KEY_PEPPER_FILE: /app/secrets/agent/.pepper
+      # Монитор и MAX выключены: живой отправитель остаётся на текущем хосте.
+      STATION_MONITOR: "0"
+      ALERTS_ENABLED: "0"
+      MAX_BOT_TOKEN: ""
+      MAX_CHAT_ID: ""
+      MAX_USER_ID: ""
+      # Нет ADB и нет внешнего MCP. IoT-токен не передаём: иначе процесс
+      # сам начнёт GET api.iot.yandex.net каждые 2 минуты.
+      ADB_PATH: /bin/false
+      GLAGOL_PROBE: ""
+      MCP_STDIO_ALLOW: ""
+      HA_URL: ""
+      HA_TOKEN: ""
+      QUASAR_IOT_TOKEN: ""
+      QUASAR_IOT_REFRESH: ""
+    volumes:
+      - ./secrets/agent:/app/secrets/agent
+    ports:
+      - "127.0.0.1:4100:4110"
+    networks:
+      - station-llm
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:4110/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  panel:
+    build:
+      context: ./src/panel
+      dockerfile: ../../docker/panel.Dockerfile
+    image: station-llm-staging-panel:local
+    container_name: station-llm-staging-panel
+    env_file:
+      - ./secrets/panel.env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      PANEL_BROWSER_ORIGINS: http://127.0.0.1:3110
+      HOSTNAME: 0.0.0.0
+      TZ: Europe/Moscow
+      # Прямой LAN до LiteLLM. Tailscale-имени на .35 нет, docker-DNS litellm тоже.
+      LITELLM_BASE_URL: http://192.168.88.207:4000
+      AGENT_SERVICE_URL: http://agent:4101
+      # Колонки пока ходят не сюда. Этот URL панель записала бы им при connect.
+      AGENT_PUBLIC_BASE: http://192.168.88.23:4100/v1
+      # Пусто: /api/status зовёт adbWarmup только если устройство задано.
+      ADB_DEVICES: ""
+      ADB_PATH: /bin/false
+      ADB_HOME: /tmp/empty-adb
+      VOICE_CHAIN_URL: http://192.168.88.23:10702
+      BELCH_VOICE_HOST: 127.0.0.1
+      BELCH_VOICE_PORT: "9"
+      # SSH-tail и мастер выключены: ключей и station-setup в staging нет.
+      VOICE_LOG_SSH_TARGET: ""
+      VOICE_LOG_SSH_KEY: /ssh/missing
+      STAND_BASE_URL: ""
+      WIZARD_BRIDGE_FORK_DIST: ""
+      STATION_SETUP_DIR: /opt/station-setup-missing
+    ports:
+      - "127.0.0.1:3110:3000"
+    networks:
+      - station-llm
+    restart: unless-stopped
+    depends_on:
+      agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/login"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 25s
+
+networks:
+  station-llm:
+    name: station-llm-staging
+    external: false

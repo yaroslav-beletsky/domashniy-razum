@@ -1,0 +1,12 @@
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { max-inline-size: 85rem; margin-inline: auto; padding: clamp(1rem, 3vw, 2rem); }
+h1 { margin: 0; font-size: 1.75rem; }
+.intro { margin: .35rem 0 1.5rem; }
+.rooms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1rem; align-items: start; }
+article { min-inline-size: 0; border: 1px solid GrayText; border-radius: .75rem; padding: 1rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.2rem; margin: 0 0 .4rem; }
+h3 { font-size: .95rem; margin: .65rem 0 .25rem; }
+.status, ul { margin: .25rem 0; }
+ul { padding-inline-start: 1.25rem; }
+li + li { margin-block-start: .45rem; }

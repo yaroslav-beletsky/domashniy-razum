@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!bridge/
+!bridge/server.mjs
+!bridge/push.mjs
+!bridge/projection.mjs
+!bridge/projection-http.mjs
+!bridge/projection-protocol.mjs

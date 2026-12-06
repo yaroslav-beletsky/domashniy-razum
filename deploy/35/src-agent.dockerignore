@@ -1,0 +1,22 @@
+# Контекст сборки агента. Секреты и чужие node_modules в образ не попадают.
+node_modules
+dist
+secrets
+*.env
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+.git
+.pepper
+*.md
+docs
+Dockerfile
+docker-compose.yml
+*.log
+.DS_Store
+._*
+**/._*
+.AppleDouble

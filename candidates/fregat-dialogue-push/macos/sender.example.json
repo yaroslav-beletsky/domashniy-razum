@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "ca_file": "/Library/StationDialogue/trust/ha-ca.pem",
+  "private_key_file": "/Library/StationDialogue/private/mac-ed25519.pem",
+  "projection_ca_file": "/Library/StationDialogue/trust/bridge-ca.pem",
+  "projection_private_key_file": "/Library/StationDialogue/private/projection-ed25519.pem"
+}

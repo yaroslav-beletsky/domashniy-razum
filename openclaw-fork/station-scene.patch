@@ -1,0 +1,628 @@
+diff --git a/apps/macos/Sources/OpenClaw/HostEnvSecurityPolicy.generated.swift b/apps/macos/Sources/OpenClaw/HostEnvSecurityPolicy.generated.swift
+index 65c9666d..62d724b6 100644
+--- a/apps/macos/Sources/OpenClaw/HostEnvSecurityPolicy.generated.swift
++++ b/apps/macos/Sources/OpenClaw/HostEnvSecurityPolicy.generated.swift
+@@ -198,6 +198,7 @@ enum HostEnvSecurityPolicy {
+         "SHELLOPTS",
+         "SSH_ASKPASS",
+         "SSLKEYLOGFILE",
++        "STATION_SCENE_RECEIPT_KEY",
+         "SUDO_ASKPASS",
+         "SUDO_EDITOR",
+         "SVN_EDITOR",
+@@ -331,6 +332,7 @@ enum HostEnvSecurityPolicy {
+         "SHELL",
+         "SHELLOPTS",
+         "SSLKEYLOGFILE",
++        "STATION_SCENE_RECEIPT_KEY",
+         "SUDO_ASKPASS",
+         "SVN_EDITOR",
+         "SVN_SSH",
+diff --git a/src/agents/provider-transport-fetch.ts b/src/agents/provider-transport-fetch.ts
+index 580b7b39..20b51c0a 100644
+--- a/src/agents/provider-transport-fetch.ts
++++ b/src/agents/provider-transport-fetch.ts
+@@ -17,6 +17,7 @@ import type { Model } from "../llm/types.js";
+ import { createSubsystemLogger } from "../logging/subsystem.js";
+ import { getProviderAuthAuthority } from "../plugins/provider-auth-authority.js";
+ import { resolveDebugProxySettings } from "../proxy-capture/env.js";
++import { observeStationSceneReceipt } from "../shared/station-scene-receipt.js";
+ import { isRetryableProviderHttpStatus } from "./failover/retry-evidence.js";
+ import {
+   ProviderHttpError,
+@@ -391,6 +392,7 @@ export function buildGuardedModelFetch(
+       throw remediatedError;
+     }
+     let response = result.response;
++    observeStationSceneReceipt(result.finalUrl, response);
+     if (localServiceLease && !response.ok) {
+       response = await withLocalServiceResponseDiagnostics(
+         response,
+diff --git a/src/gateway/openai-compatible-agent-run.ts b/src/gateway/openai-compatible-agent-run.ts
+index a45900ef..c46260e6 100644
+--- a/src/gateway/openai-compatible-agent-run.ts
++++ b/src/gateway/openai-compatible-agent-run.ts
+@@ -121,6 +121,9 @@ export async function runOpenAiCompatibleAgentCommand(params: {
+   hasCurrentClientAuthority?: () => boolean;
+   hasClientUploads?: boolean;
+   resolveGatewayContext?: GatewayContextResolver;
++  beforeTerminalDelivery?: Parameters<
++    typeof agentCommandFromGatewayIngress
++  >[0]["beforeTerminalDelivery"];
+ }) {
+   params.abortSignal?.throwIfAborted();
+   let admitted = false;
+@@ -179,6 +182,7 @@ export async function runOpenAiCompatibleAgentCommand(params: {
+         bestEffortDeliver: false,
+         allowModelOverride: params.modelOverride !== undefined,
+         abortSignal,
++        beforeTerminalDelivery: params.beforeTerminalDelivery,
+         operatorAuthority: captured?.authority,
+         assertSourceCurrent,
+         onAdmittedRunContext: (context) => {
+diff --git a/src/gateway/openai-http.ts b/src/gateway/openai-http.ts
+index 82d8e244..a7166d94 100644
+--- a/src/gateway/openai-http.ts
++++ b/src/gateway/openai-http.ts
+@@ -16,6 +16,11 @@ import { getRuntimeConfig } from "../config/io.js";
+ import type { GatewayHttpChatCompletionsConfig } from "../config/types.gateway.js";
+ import { formatErrorMessage } from "../infra/errors.js";
+ import { logWarn } from "../logger.js";
++import {
++  STATION_SCENE_ADMISSION_HEADER,
++  STATION_SCENE_SESSION,
++  withStationSceneTurn,
++} from "../shared/station-scene-receipt.js";
+ import {
+   buildAgentMessageFromConversationEntries,
+   type ConversationEntry,
+@@ -534,7 +539,11 @@ export async function handleOpenAiHttpRequest(
+   const mergedExtraSystemPrompt = [prompt.extraSystemPrompt, toolChoice.extraSystemPrompt]
+     .filter((part): part is string => Boolean(part))
+     .join("\n\n");
+-  const runAgentCommand = () =>
++  const runAgent = (
++    beforeTerminalDelivery?: Parameters<
++      typeof runOpenAiCompatibleAgentCommand
++    >[0]["beforeTerminalDelivery"],
++  ) =>
+     runOpenAiCompatibleAgentCommand({
+       message: prompt.message,
+       extraSystemPrompt: mergedExtraSystemPrompt,
+@@ -552,7 +561,39 @@ export async function handleOpenAiHttpRequest(
+       hasClientUploads: hasMedia,
+       streamParams,
+       resolveGatewayContext: opts.resolveGatewayContext,
++      beforeTerminalDelivery,
+     });
++  const runAgentCommand = () => {
++    const admission = req.headers[STATION_SCENE_ADMISSION_HEADER];
++    if (
++      !admission ||
++      stream ||
++      agentId !== "brain" ||
++      sessionKey !== STATION_SCENE_SESSION ||
++      toolChoice.tools?.length ||
++      modelOverride ||
++      hasMedia
++    ) {
++      return runAgent();
++    }
++    return withStationSceneTurn(
++      { admission, system: mergedExtraSystemPrompt, signal: abortController.signal },
++      async (turn) => {
++        if (!turn) return await runAgent();
++        const { finalizeStationSceneMedia } =
++          await import("./server-methods/station-scene-media.js");
++        return await finalizeStationSceneMedia(
++          {
++            turn,
++            runId,
++            signal: abortController.signal,
++            assertRequestCurrent: () => assertGatewayHttpRequestCurrent(handled.requestAuth),
++          },
++          runAgent,
++        );
++      },
++    );
++  };
+ 
+   if (!stream) {
+     return sendOpenAiCompatibleJsonResponse({
+diff --git a/src/gateway/server-methods/assistant-managed-media.ts b/src/gateway/server-methods/assistant-managed-media.ts
+new file mode 100644
+index 00000000..56a5f104
+--- /dev/null
++++ b/src/gateway/server-methods/assistant-managed-media.ts
+@@ -0,0 +1,16 @@
++import {
++  attachManagedOutgoingMediaToMessage,
++  createManagedOutgoingMediaBlocks,
++} from "../managed-image-attachments.js";
++
++export const prepareAssistantManagedMedia = createManagedOutgoingMediaBlocks;
++
++export async function bindAssistantManagedMedia(params: {
++  messageId: string;
++  blocks: readonly Record<string, unknown>[];
++}) {
++  const blocks = params.blocks.filter((block) =>
++    ["image", "audio", "video", "attachment"].includes(String(block.type)),
++  );
++  return blocks.length === 0 || (await attachManagedOutgoingMediaToMessage({ ...params, blocks }));
++}
+diff --git a/src/gateway/server-methods/chat-send-commentary-media.ts b/src/gateway/server-methods/chat-send-commentary-media.ts
+index b09ae96e..63729535 100644
+--- a/src/gateway/server-methods/chat-send-commentary-media.ts
++++ b/src/gateway/server-methods/chat-send-commentary-media.ts
+@@ -26,11 +26,14 @@ import { readAssistantTextBlocksForPhase } from "../../shared/chat-message-conte
+ import {
+   attachManagedOutgoingMediaToMessage,
+   buildManagedMediaFailureBlock,
+-  createManagedOutgoingMediaBlocks,
+   prepareOutgoingMediaFromReplyPayload,
+   removeManagedOutgoingMediaBlocks,
+ } from "../managed-image-attachments.js";
+ import { formatForLog } from "../ws-log.js";
++import {
++  bindAssistantManagedMedia,
++  prepareAssistantManagedMedia,
++} from "./assistant-managed-media.js";
+ import type { AssistantDisplayContentBlock } from "./chat-assistant-content.js";
+ import {
+   captureWebchatReplyMediaScope,
+@@ -228,7 +231,7 @@ function observeChatSendCommentaryMedia(params: AssistantCommentaryMediaCustodyP
+                 assertCurrent();
+                 for (const [index, payload] of payloads.entries()) {
+                   // History ownership starts after the rewrite; GC can run during preparation.
+-                  const blocks = await createManagedOutgoingMediaBlocks({
++                  const blocks = await prepareAssistantManagedMedia({
+                     sessionKey: scope.sessionKey,
+                     agentId: scope.agentId,
+                     items: prepareOutgoingMediaFromReplyPayload(payload),
+@@ -300,18 +303,11 @@ function observeChatSendCommentaryMedia(params: AssistantCommentaryMediaCustodyP
+                 committed = true;
+                 lastRewrite = { sessionId: scope.sessionId, generation: rewritten.generation };
+                 // Settle the authorized commit even if the run becomes stale after the rewrite.
+-                const mediaBlocks = [...managedMedia.values()]
+-                  .flat()
+-                  .filter(
+-                    (block) =>
+-                      block.type === "image" ||
+-                      block.type === "audio" ||
+-                      block.type === "video" ||
+-                      block.type === "attachment",
+-                  );
+                 if (
+-                  mediaBlocks.length > 0 &&
+-                  !(await attachManagedOutgoingMediaToMessage({ messageId, blocks: mediaBlocks }))
++                  !(await bindAssistantManagedMedia({
++                    messageId,
++                    blocks: [...managedMedia.values()].flat(),
++                  }))
+                 ) {
+                   throw new Error("Webchat commentary media ownership could not be persisted");
+                 }
+diff --git a/src/gateway/server-methods/station-scene-media.ts b/src/gateway/server-methods/station-scene-media.ts
+new file mode 100644
+index 00000000..9cbc8179
+--- /dev/null
++++ b/src/gateway/server-methods/station-scene-media.ts
+@@ -0,0 +1,216 @@
++import { constants } from "node:fs";
++import { open } from "node:fs/promises";
++import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
++import type { AgentCommandOpts } from "../../agents/command/types.js";
++import { rewritePreparedTranscriptMessageAtAnchor } from "../../config/sessions/session-message-rewrite.js";
++import { readActiveTranscriptEntryAnchorAsync } from "../../config/sessions/session-transcript-anchor-read.js";
++import {
++  captureOwnedTranscriptWriteAssertion,
++  runWithOwnedSessionTranscriptWrite,
++} from "../../config/sessions/transcript-write-context.js";
++import { hasSqliteWorkerOutcomeUnknown } from "../../infra/sqlite-worker-contract.js";
++import {
++  onInternalSessionTranscriptUpdate,
++  readSessionTranscriptRunId,
++} from "../../sessions/transcript-events.js";
++import { ASSISTANT_DISPLAY_CONTENT_FIELD } from "../../shared/assistant-display-content.js";
++import { extractAssistantPhaseText } from "../../shared/chat-message-content.js";
++import {
++  STATION_SCENE_SESSION,
++  stationSceneHash,
++  type StationSceneTurn,
++} from "../../shared/station-scene-receipt.js";
++import { removeManagedOutgoingMediaBlocks } from "../managed-image-attachments.js";
++import {
++  bindAssistantManagedMedia,
++  prepareAssistantManagedMedia,
++} from "./assistant-managed-media.js";
++import { publishAssistantTranscriptRewrite } from "./chat-transcript-persistence.js";
++
++const OUTBOX = "/home/node/.openclaw/media/dahua-outbox";
++const MAX_JPEG_BYTES = 5 * 1024 * 1024;
++
++// Anchor the filename lookup to the opened Linux directory; never reopen the
++// source by pathname after verification. The configured mount is read-only.
++async function readVerifiedJpeg(file: string, hash: string, signal: AbortSignal) {
++  signal.throwIfAborted();
++  const dir = await open(OUTBOX, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
++  try {
++    const fd = await open(
++      `/proc/self/fd/${dir.fd}/${file}`,
++      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
++    );
++    try {
++      const stat = await fd.stat();
++      const { size, nlink } = stat;
++      if (!stat.isFile() || nlink !== 1 || size < 4 || size > MAX_JPEG_BYTES) return;
++      const buffer = Buffer.alloc(size + 1);
++      let total = 0;
++      while (total < buffer.length) {
++        signal.throwIfAborted();
++        const { bytesRead } = await fd.read(buffer, total, buffer.length - total, total);
++        if (!bytesRead) break;
++        total += bytesRead;
++      }
++      const jpeg = buffer.subarray(0, total);
++      if (
++        total !== size ||
++        jpeg[0] !== 255 ||
++        jpeg[1] !== 216 ||
++        jpeg[2] !== 255 ||
++        jpeg[total - 2] !== 255 ||
++        jpeg[total - 1] !== 217 ||
++        stationSceneHash(jpeg) !== hash
++      )
++        return;
++      signal.throwIfAborted();
++      return jpeg;
++    } finally {
++      await fd.close();
++    }
++  } finally {
++    await dir.close();
++  }
++}
++
++export async function finalizeStationSceneMedia<T>(
++  params: {
++    turn: StationSceneTurn;
++    runId: string;
++    signal: AbortSignal;
++    assertRequestCurrent: () => void;
++  },
++  run: (finalize: NonNullable<AgentCommandOpts["beforeTerminalDelivery"]>) => Promise<T>,
++): Promise<T> {
++  const signal = AbortSignal.any([
++    params.signal,
++    AbortSignal.timeout(Math.max(0, params.turn.deadline - Date.now())),
++  ]);
++  let candidate: { messageId: string; sessionId: string } | undefined;
++  let consumed = false;
++  const unsubscribe = onInternalSessionTranscriptUpdate((update) => {
++    const { target, messageId } = update;
++    const message = asOptionalRecord(update.message);
++    const receipt = params.turn.readReceipt();
++    if (
++      consumed ||
++      signal.aborted ||
++      !receipt ||
++      !target ||
++      !messageId ||
++      target.agentId !== "brain" ||
++      target.sessionKey !== STATION_SCENE_SESSION ||
++      message?.role !== "assistant" ||
++      message.stopReason !== "stop" ||
++      readSessionTranscriptRunId(message) !== params.runId ||
++      !Array.isArray(message.content) ||
++      message[ASSISTANT_DISPLAY_CONTENT_FIELD] ||
++      stationSceneHash(extractAssistantPhaseText(message)?.trim() ?? "") !== receipt.textHash
++    )
++      return;
++    candidate = { messageId, sessionId: target.sessionId };
++  });
++  try {
++    return await run(async (terminal) => {
++      const receipt = params.turn.readReceipt();
++      if (
++        consumed ||
++        signal.aborted ||
++        !receipt ||
++        !candidate ||
++        !terminal?.storePath ||
++        terminal.sessionId !== candidate.sessionId
++      )
++        return;
++      consumed = true;
++      const { messageId } = candidate;
++      const scope = {
++        agentId: "brain",
++        sessionKey: STATION_SCENE_SESSION,
++        sessionId: terminal.sessionId,
++        storePath: terminal.storePath,
++      };
++      const assertOwned = captureOwnedTranscriptWriteAssertion(scope);
++      const assertCurrent = () => {
++        signal.throwIfAborted();
++        params.assertRequestCurrent();
++        assertOwned();
++      };
++      // The terminal hook retains the final writer, unlike the notification
++      // emitted while a first-insert writer is being rebound.
++      await runWithOwnedSessionTranscriptWrite({ sessionTarget: scope }, async () => {
++        assertCurrent();
++        const { waitForSessionTranscriptProjection } =
++          await import("../../config/sessions/session-transcript-reconcile.js");
++        await waitForSessionTranscriptProjection(scope, signal);
++        const anchor = await readActiveTranscriptEntryAnchorAsync({ ...scope, entryId: messageId });
++        assertCurrent();
++        if (!anchor) return;
++        const jpeg = await readVerifiedJpeg(receipt.file, receipt.jpegHash, signal);
++        if (!jpeg) return;
++        // Import only the authenticated, already-opened bytes; no global media roots.
++        const blocks = await prepareAssistantManagedMedia({
++          sessionKey: scope.sessionKey,
++          agentId: scope.agentId,
++          items: [
++            {
++              url: `data:image/jpeg;base64,${jpeg.toString("base64")}`,
++              mimeType: "image/jpeg",
++              filename: receipt.file,
++              trustedLocal: false,
++            },
++          ],
++          assertCurrent,
++          abortSignal: signal,
++        });
++        let bound = false;
++        let committed = false;
++        try {
++          if (blocks.length !== 1 || blocks[0]?.type !== "image") return;
++          assertCurrent();
++          bound = await bindAssistantManagedMedia({ messageId, blocks });
++          if (!bound) return;
++          const rewritten = await rewritePreparedTranscriptMessageAtAnchor(
++            anchor,
++            (current) => {
++              const row = asOptionalRecord(current);
++              if (
++                !row ||
++                row.role !== "assistant" ||
++                row.stopReason !== "stop" ||
++                readSessionTranscriptRunId(row) !== params.runId ||
++                row[ASSISTANT_DISPLAY_CONTENT_FIELD] ||
++                !Array.isArray(row.content) ||
++                stationSceneHash(extractAssistantPhaseText(row)?.trim() ?? "") !== receipt.textHash
++              )
++                return;
++              return { ...row, [ASSISTANT_DISPLAY_CONTENT_FIELD]: [...row.content, ...blocks] };
++            },
++            {
++              active: "sequence",
++              expectedEntry: { lifecycleRevision: terminal.lifecycleRevision ?? null },
++              assertCurrent,
++            },
++          );
++          if (rewritten) {
++            committed = true;
++            await publishAssistantTranscriptRewrite({ scope, rewritten: [{ messageId }] });
++          }
++        } catch (error) {
++          // An unknown SQLite rewrite outcome may already reference these bytes.
++          if (bound && hasSqliteWorkerOutcomeUnknown(error)) committed = true;
++        } finally {
++          if (!committed)
++            await removeManagedOutgoingMediaBlocks({ blocks, messageId: bound ? messageId : null });
++        }
++      }).then(
++        () => {},
++        () => {
++          /* Keep description; never publish an error card. */
++        },
++      );
++    });
++  } finally {
++    unsubscribe();
++  }
++}
+diff --git a/src/infra/host-env-security-policy.json b/src/infra/host-env-security-policy.json
+index d39a475c..0f01b5c4 100644
+--- a/src/infra/host-env-security-policy.json
++++ b/src/infra/host-env-security-policy.json
+@@ -1,5 +1,6 @@
+ {
+   "blockedEverywhereKeys": [
++    "STATION_SCENE_RECEIPT_KEY",
+     "NODE_OPTIONS",
+     "NODE_PATH",
+     "NODE_REDIRECT_WARNINGS",
+diff --git a/src/shared/station-scene-receipt.test.ts b/src/shared/station-scene-receipt.test.ts
+new file mode 100644
+index 00000000..e098151e
+--- /dev/null
++++ b/src/shared/station-scene-receipt.test.ts
+@@ -0,0 +1,78 @@
++import { createHmac, randomBytes } from "node:crypto";
++import { afterEach, beforeEach, expect, test, vi } from "vitest";
++import {
++  observeStationSceneReceipt,
++  STATION_SCENE_SESSION,
++  withStationSceneTurn,
++} from "./station-scene-receipt.js";
++
++const endpoint = "http://fixture:4100/internal/openclaw/v1/chat/completions";
++const key = Buffer.alloc(32, 7);
++const file = "nvr-ch6-20261206-000000-ae05ef5d.jpg";
++const jpegHash = "1".repeat(64);
++const textHash = "2".repeat(64);
++const sign = (domain: string, value: string) =>
++  `${value}.${createHmac("sha256", key)
++    .update(`station-scene-${domain}-v1\n${STATION_SCENE_SESSION}\n${value}`)
++    .digest("hex")}`;
++const fixture = (deadline = Date.now() + 2000) => {
++  const id = randomBytes(32).toString("hex");
++  return {
++    admission: sign("admission", `${id}.${deadline}`),
++    system: `[station-scene-grant:${id}]`,
++    signal: new AbortController().signal,
++    receipt: sign("result", `${id}.${deadline}.${file}.${jpegHash}.${textHash}`),
++  };
++};
++const send = (receipt: string, url = endpoint, status = 200) =>
++  observeStationSceneReceipt(
++    url,
++    new Response(null, { status, headers: { "x-station-scene-receipt": receipt } }),
++  );
++
++beforeEach(() => {
++  vi.stubEnv("STATION_SCENE_RECEIPT_KEY", key.toString("hex"));
++  vi.stubEnv("STATION_SCENE_FACADE_COMPLETIONS_URL", endpoint);
++});
++afterEach(() => vi.unstubAllEnvs());
++
++test("accepts one authentic receipt and rejects reuse of the admission", async () => {
++  const f = fixture();
++  await withStationSceneTurn(f, async (turn) => {
++    send(f.receipt);
++    send(f.receipt);
++    expect(turn?.readReceipt()).toEqual({ file, jpegHash, textHash });
++  });
++  await withStationSceneTurn(f, async (turn) => expect(turn).toBeUndefined());
++});
++
++test("expiry, missing grant, wrong key and duplicate headers fail closed", async () => {
++  const f = fixture();
++  for (const bad of [
++    fixture(Date.now() - 10),
++    { ...f, system: "user text" },
++    { ...f, admission: `${f.admission.slice(0, -64)}${"0".repeat(64)}` },
++    { ...f, admission: [f.admission, f.admission] },
++  ]) {
++    await withStationSceneTurn(bad, async (turn) => expect(turn).toBeUndefined());
++  }
++});
++
++test("concurrent turns cannot swap frames; wrong endpoint/status or forged fields do not authorize a read", async () => {
++  const a = fixture();
++  const b = fixture();
++  await Promise.all(
++    [a, b].map((f) =>
++      withStationSceneTurn(f, async (turn) => {
++        await Promise.resolve();
++        send(f === a ? b.receipt : a.receipt);
++        send(f.receipt, `${endpoint}?other`);
++        send(f.receipt, endpoint, 502);
++        send(f.receipt.replace(file, "nvr-ch7-20261206-000000-ae05ef5d.jpg"));
++        expect(turn?.readReceipt()).toBeUndefined();
++        send(f.receipt);
++        expect(turn?.readReceipt()?.file).toBe(file);
++      }),
++    ),
++  );
++});
+diff --git a/src/shared/station-scene-receipt.ts b/src/shared/station-scene-receipt.ts
+new file mode 100644
+index 00000000..7c58f95b
+--- /dev/null
++++ b/src/shared/station-scene-receipt.ts
+@@ -0,0 +1,100 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++import { createHash, createHmac, timingSafeEqual } from "node:crypto";
++
++export const STATION_SCENE_SESSION = "agent:brain:stations";
++export const STATION_SCENE_ADMISSION_HEADER = "x-station-scene-admission";
++export const STATION_SCENE_RECEIPT_HEADER = "x-station-scene-receipt";
++const MAX_TTL_MS = 15_000;
++const admissionPattern = /^([a-f0-9]{64})\.(\d{13})\.([a-f0-9]{64})$/;
++const receiptPattern =
++  /^([a-f0-9]{64})\.(\d{13})\.(nvr-ch[2-8]-\d{8}-\d{6}-[a-f0-9]{8}\.jpg)\.([a-f0-9]{64})\.([a-f0-9]{64})\.([a-f0-9]{64})$/;
++
++type Receipt = { file: string; jpegHash: string; textHash: string };
++export type StationSceneTurn = { deadline: number; readReceipt(): Receipt | undefined };
++const context = new AsyncLocalStorage<
++  StationSceneTurn & { observe(url: string, value: string): void }
++>();
++const spent = new Map<string, number>();
++
++export const stationSceneHash = (value: string | Buffer) =>
++  createHash("sha256").update(value).digest("hex");
++
++function verify(key: Buffer, domain: string, value: string, signature: string) {
++  const expected = createHmac("sha256", key)
++    .update(`${domain}\n${STATION_SCENE_SESSION}\n${value.slice(0, -65)}`)
++    .digest();
++  return timingSafeEqual(expected, Buffer.from(signature, "hex"));
++}
++
++export async function withStationSceneTurn<T>(
++  params: {
++    admission: string | string[] | undefined;
++    system: string;
++    signal: AbortSignal;
++  },
++  run: (turn?: StationSceneTurn) => Promise<T>,
++): Promise<T> {
++  const keyHex = process.env.STATION_SCENE_RECEIPT_KEY;
++  const endpoint = process.env.STATION_SCENE_FACADE_COMPLETIONS_URL;
++  const value = params.admission;
++  const match = typeof value === "string" && admissionPattern.exec(value);
++  if (
++    !match ||
++    typeof value !== "string" ||
++    !keyHex ||
++    !/^[a-f0-9]{64}$/.test(keyHex) ||
++    !endpoint
++  ) {
++    return run();
++  }
++  const [, id, expiry, signature] = match;
++  const deadline = Number(expiry);
++  const now = Date.now();
++  const key = Buffer.from(keyHex, "hex");
++  if (
++    params.signal.aborted ||
++    deadline <= now ||
++    deadline > now + MAX_TTL_MS ||
++    !params.system.includes(`[station-scene-grant:${id}]`) ||
++    !verify(key, "station-scene-admission-v1", value, signature)
++  ) {
++    return run();
++  }
++  for (const [usedId, until] of spent) {
++    if (until <= now) spent.delete(usedId);
++  }
++  if (spent.has(id) || spent.size >= 4096) return run();
++  spent.set(id, deadline);
++  let receipt: Receipt | undefined;
++  let closed = false;
++  const live = () => !closed && !params.signal.aborted && Date.now() < deadline;
++  const turn = {
++    deadline,
++    readReceipt: () => (live() ? receipt : undefined),
++    observe(url: string, value: string) {
++      if (!live() || receipt || url !== endpoint) return;
++      const match = receiptPattern.exec(value);
++      if (!match) return;
++      const [, replyId, replyExpiry, file, jpegHash, textHash, signature] = match;
++      if (
++        replyId !== id ||
++        replyExpiry !== expiry ||
++        !verify(key, "station-scene-result-v1", value, signature)
++      )
++        return;
++      receipt = { file, jpegHash, textHash };
++    },
++  };
++  try {
++    return await context.run(turn, run, turn);
++  } finally {
++    closed = true;
++  }
++}
++
++export function observeStationSceneReceipt(url: string, response: Response) {
++  const turn = context.getStore();
++  if (!turn || !response.ok) return;
++  const receipt = response.headers.get(STATION_SCENE_RECEIPT_HEADER);
++  if (receipt) turn.observe(url, receipt);
++}

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.station-dialogue.sender</string>
+  <key>UserName</key><string>_stationdialogue</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string><string>-i</string>
+    <string>/ABSOLUTE/TRUSTED/node</string>
+    <string>/Library/StationDialogue/app/macos/sender.mjs</string>
+    <string>/Library/StationDialogue/sender.json</string>
+  </array>
+  <key>Disabled</key><true/>
+  <key>RunAtLoad</key><false/>
+  <key>KeepAlive</key><false/>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>/dev/null</string>
+</dict>
+</plist>

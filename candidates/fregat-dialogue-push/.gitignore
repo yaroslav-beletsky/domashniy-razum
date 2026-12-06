@@ -1,0 +1,7 @@
+/out/
+*.pem
+*.key
+*.pub
+*.token
+/macos/sender.json
+/macos/local.station-dialogue.sender.plist

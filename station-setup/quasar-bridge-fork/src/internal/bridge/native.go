@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"quasarbridge/internal/telemetry"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	header "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/common/event_header"
 	continuation "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/continue_request"
 	ack "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/input_start_ack"
+	spotter "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/spotter_validation"
 	tts "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/events/tts_generate"
 	client "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/client"
 	server "github.com/freequasar/quasar-go-genproto/proto/alice/protos/api/alicekit/protocol/server"
@@ -54,6 +56,7 @@ type nativeRequest struct {
 	partial                         uint32
 	responseID                      string
 	final                           bool
+	spotterPending                  bool
 	header                          *header.TEventHeader
 	isText                          bool
 	ttsStarted                      bool
@@ -131,6 +134,7 @@ func (n *Native) startCaseWatcher() {
 				return
 			case <-t.C:
 				n.runTtsCases()
+				n.runIotCases()
 			}
 		}
 	})
@@ -144,6 +148,17 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 	if stat := e.GetRequestStat(); stat != nil {
 		kind := "none"
 		raw := strings.ToLower(stat.GetError())
+		// A rejected activation must never execute tools, even if final ASR arrives
+		// later. RequestStat can precede AsrResult (multiroom loser).
+		if strings.Contains(raw, "spottingrejected") || strings.Contains(raw, "spotterrejected") || strings.Contains(raw, "nospeechdetected") {
+			n.mu.Lock()
+			if p := n.requests[stat.GetRequestMessageId()]; p != nil {
+				p.canceled = true
+				p.cancel()
+				slog.Info("native_asr_canceled", "request", requestTag(p.id), "reason", stat.GetError())
+			}
+			n.mu.Unlock()
+		}
 		if raw != "" {
 			kind = "other"
 			if strings.Contains(raw, "timeout") || strings.Contains(raw, "timed out") || strings.Contains(raw, "deadline") {
@@ -155,6 +170,9 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		timestamps := stat.GetTimestamps()
 		reported := func(value string) bool { return value != "" && value != "0" }
 		slog.Info("native_playback_status", "request", requestTag(stat.GetRequestMessageId()), "error_class", kind, "playback_reported", reported(timestamps.GetOnSoundPlayerBeginTime()) || reported(timestamps.GetOnPlayerBegin()), "finished_reported", reported(timestamps.GetOnSoundPlayerEndTime()) || reported(timestamps.GetOnPlayerEnd()))
+		if raw != "" && !normalNativeCancellation(raw) {
+			telemetry.Report("native_playback_status", kind, stat.GetError(), stat.GetRequestMessageId(), "")
+		}
 	}
 	var req *request.TAliceRequestProto
 	switch f.Kind() {
@@ -190,6 +208,7 @@ func (n *Native) Client(ctx context.Context, k websocket.MessageType, data []byt
 		})
 		p.header = proto.Clone(e.GetHeader()).(*header.TEventHeader)
 		p.isText = f.Kind() == "TextInput"
+		p.spotterPending = !p.isText && req.GetEnableSpotterValidation()
 		p.input = append([]byte{}, data...)
 		p.gated = !p.isText || n.GateText
 
@@ -412,15 +431,54 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 	p, isTTS := n.findLocked(e.GetHeader())
 	if r := e.GetAliceResponse(); r != nil {
 		var ds []string
-		for _, d := range r.GetResponse().GetDirectives() {
+		for i, d := range r.GetResponse().GetDirectives() {
 			ds = append(ds, d.GetType()+":"+d.GetName())
+			dumpCloudDirective(i, d) // station-llm fork: съём эталона для iot-инжекта
 		}
 
 		slog.Info("native_cloud_shape", "matched", p != nil, "directives", ds, "cards", len(r.GetResponse().GetCards()), "voice_text_bytes", len(r.GetVoiceResponse().GetOutputSpeech().GetText()))
 	}
+	if pu := e.GetPush(); pu != nil {
+		var ds []string
+		for i, d := range pu.GetDirectives() {
+			ds = append(ds, d.GetType()+":"+d.GetName())
+			dumpCloudDirective(i, d) // station-llm fork: съём директив push-канала (IoT)
+		}
+		if len(ds) > 0 {
+			slog.Info("native_push_shape", "push_ids", pu.GetPushIds(), "directives", ds)
+		}
+	}
+	if sp := e.GetSyncPush(); sp != nil {
+		var ds []string
+		if d := sp.GetSyncRequest().GetExecuteDirective().GetDirective(); d != nil {
+			ds = append(ds, d.GetType()+":"+d.GetName())
+			dumpCloudDirective(0, d) // station-llm fork: съём директив syncpush-канала (IoT)
+		}
+		for i, d := range sp.GetSyncRequest().GetExecuteDirectiveChain().GetDirectives() {
+			ds = append(ds, d.GetType()+":"+d.GetName())
+			dumpCloudDirective(i, d)
+		}
+		slog.Info("native_syncpush_shape", "push_id", sp.GetPushId(), "directives", ds,
+			"has_get_device_state", sp.GetSyncRequest().GetGetDeviceState() != nil)
+	}
 	if p == nil {
 		n.mu.Unlock()
 		return n.down(ctx, k, data)
+	}
+	if validation := e.GetSpotterValidation(); validation != nil && !isTTS {
+		p.spotterPending = false
+		rejected := validation.GetResult() != spotter.TSpotterValidation_Ok || validation.GetCanceledCauseOfMultiactivation()
+		if rejected {
+			p.canceled = true
+			p.cancel()
+		}
+		slog.Info("native_spotter_validation", "request", requestTag(p.id), "result", validation.GetResult().String(), "multiroom_canceled", validation.GetCanceledCauseOfMultiactivation())
+		n.mu.Unlock()
+		n.maybeResolve(p)
+		return n.down(ctx, k, data)
+	}
+	if ex := e.GetEventException(); ex != nil && !p.canceled {
+		telemetry.Report("native_exception", "exception", ex.GetError().GetErrorMessage(), p.id, p.text)
 	}
 	if isTTS {
 		if p.canceled {
@@ -434,6 +492,7 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 				}
 			}
 			if ex := e.GetEventException(); ex != nil && p.probe != nil {
+				telemetry.Report("native_exception", "tts", ex.GetError().GetErrorMessage(), p.id, p.text)
 				p.probe.fail(ex.GetError().GetErrorMessage())
 			}
 			n.mu.Unlock()
@@ -517,6 +576,7 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 				_ = n.sendCancel(p.ctx, p.id)
 				if err := n.reply(p, result.Answer); err != nil {
 					slog.Warn("native_reply_failed", "request", requestTag(p.id))
+					telemetry.Report("native_reply_failed", "reply", err.Error(), p.id, p.text)
 				}
 				slog.Info("native_fallback", "request", requestTag(p.id), "route", "llm")
 			})
@@ -568,7 +628,7 @@ func (n *Native) Server(ctx context.Context, k websocket.MessageType, data []byt
 }
 func (n *Native) maybeResolve(p *nativeRequest) {
 	n.mu.Lock()
-	if p.started || p.canceled || (strings.TrimSpace(p.text) == "" && !p.final) {
+	if p.started || p.canceled || p.spotterPending || (strings.TrimSpace(p.text) == "" && !p.final) {
 		n.mu.Unlock()
 		return
 	}
@@ -669,8 +729,20 @@ func (n *Native) maybeResolve(p *nativeRequest) {
 		}
 		if err := n.reply(p, result.Answer); err != nil {
 			slog.Warn("native_reply_failed", "request", requestTag(p.id))
+			telemetry.Report("native_reply_failed", "reply", err.Error(), p.id, p.text)
 		}
 	})
+}
+
+// Expected ASR lifecycle events, not errors worth paging the owner about.
+func normalNativeCancellation(raw string) bool {
+	raw = strings.ToLower(raw)
+	for _, marker := range []string{"spottingrejected", "spotterrejected", "nospeechdetected", "cancel", "interrupt"} {
+		if strings.Contains(raw, marker) {
+			return true
+		}
+	}
+	return false
 }
 func (n *Native) sendCancel(ctx context.Context, id string) error {
 	m := &client.TClientMessage{Message: &client.TClientMessage_Event{Event: &client.TClientMessage_TEvent{Header: &header.TEventHeader{MessageId: newID()}, Event: &client.TClientMessage_TEvent_CancelRequest{CancelRequest: &cancellation.TCancelRequest{RequestMessageId: id, Reason: &cancellation.TCancelRequest_LocalExecution{LocalExecution: &cancellation.TCancelRequest_TReasonLocalExecution{}}}}}}}

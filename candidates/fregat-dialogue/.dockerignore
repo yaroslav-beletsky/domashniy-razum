@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!overlay/
+!overlay/bridge/
+!overlay/bridge/src/
+!overlay/bridge/src/app.mjs
+!overlay/bridge/src/config.mjs
+!overlay/bridge/src/dialogue.mjs
+!overlay/bridge/src/server.mjs

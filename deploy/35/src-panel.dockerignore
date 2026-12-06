@@ -1,0 +1,20 @@
+# Контекст сборки панели. .env с ключами и локальные сборки отрезаны.
+node_modules
+.next
+out
+build
+.git
+.env
+.env.*
+!.env.example
+*.pem
+secrets
+*.log
+.DS_Store
+._*
+**/._*
+.AppleDouble
+coverage
+.vercel
+*.tsbuildinfo
+README.md

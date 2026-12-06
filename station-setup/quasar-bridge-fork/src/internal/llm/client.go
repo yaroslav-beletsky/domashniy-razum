@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"quasarbridge/internal/telemetry"
 	"regexp"
 	"strings"
 	"time"
@@ -93,7 +94,18 @@ func (c *Client) Complete(ctx context.Context, messages []Message, structured bo
 func (c *Client) Chat(ctx context.Context, messages []Message, tools []Tool) (Message, error) {
 	return c.chat(ctx, messages, false, tools)
 }
-func (c *Client) chat(ctx context.Context, messages []Message, structured bool, tools []Tool) (Message, error) {
+func (c *Client) chat(ctx context.Context, messages []Message, structured bool, tools []Tool) (answer Message, failure error) {
+	defer func() {
+		if failure != nil && !errors.Is(failure, context.Canceled) {
+			user := ""
+			for _, m := range messages {
+				if m.Role == "user" {
+					user = m.Content
+				}
+			}
+			telemetry.Report("llm_request_failed", "llm", failure.Error(), "", user)
+		}
+	}()
 	if err := ValidateChatParameters(c.ChatParameters); err != nil {
 		return Message{}, err
 	}

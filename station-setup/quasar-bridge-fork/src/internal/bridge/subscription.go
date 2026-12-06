@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"log/slog"
+	"quasarbridge/internal/telemetry"
 	"slices"
 	"sync"
 
@@ -283,6 +284,9 @@ func (s *subscriptionSession) capability(id string, cap *anypb.Any, holder *endp
 	s.monitor.mu.Unlock()
 	if !exists || previous != report {
 		if status == "blocked_subscription" || status == "blocked_by_ttl" || status == "blocked" {
+			if !exists || previous.Status != status {
+				telemetry.Report("subscription_blocked", status, "Subscription state changed to "+status, "", "")
+			}
 			slog.Warn("speaker_subscription_state", "connection", s.id, "status", status, "brick_status", report.BrickStatus, "subscription_mode", report.SubscriptionMode, "subscription_status", report.SubscriptionStatus)
 		} else {
 			slog.Info("speaker_subscription_state", "connection", s.id, "status", status)

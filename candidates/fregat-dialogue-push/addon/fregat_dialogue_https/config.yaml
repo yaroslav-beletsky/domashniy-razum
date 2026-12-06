@@ -1,0 +1,22 @@
+name: Fregat Dialogue HTTPS
+version: "0.1.0"
+slug: fregat_dialogue_https
+description: Private LAN HTTPS for Home Assistant and the Dialogue candidate
+arch: [aarch64, amd64]
+startup: application
+boot: manual
+host_network: true
+stdin: true
+backup_exclude: [tls.pem, ".tls-*"]
+options:
+  lan_ip: ""
+  lan_cidr: ""
+  mac_ip: ""
+  https_port: 8443
+  provision_only: true
+schema:
+  lan_ip: str
+  lan_cidr: str
+  mac_ip: str
+  https_port: port
+  provision_only: bool

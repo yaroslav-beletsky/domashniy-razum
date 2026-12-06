@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Диалог</title>
+  <link rel="stylesheet" href="./panel.css">
+  <script defer src="./panel.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Диалог</h1>
+    <p class="intro">Распознанная речь и текст к озвучке. Это отдельные списки, не история связанных реплик.</p>
+    <div class="rooms">
+      <article data-station="1" aria-labelledby="room-1">
+        <h2 id="room-1">Кабинет</h2>
+        <p class="status" role="status">Источник не подключён</p>
+        <div class="content" hidden><h3>Распознано</h3><ul class="heard"></ul><h3>К озвучке</h3><ul class="speech"></ul></div>
+      </article>
+      <article data-station="2" aria-labelledby="room-2">
+        <h2 id="room-2">Детская</h2>
+        <p class="status" role="status">Источник не подключён</p>
+        <div class="content" hidden><h3>Распознано</h3><ul class="heard"></ul><h3>К озвучке</h3><ul class="speech"></ul></div>
+      </article>
+      <article data-station="10" aria-labelledby="room-10">
+        <h2 id="room-10">Гостинная</h2>
+        <p class="status" role="status">Источник не подключён</p>
+        <div class="content" hidden><h3>Распознано</h3><ul class="heard"></ul><h3>К озвучке</h3><ul class="speech"></ul></div>
+      </article>
+    </div>
+    <details id="provision" hidden>
+      <summary>Подключение источника</summary>
+      <p data-result role="status"></p>
+      <p data-public hidden><label>Открытый ключ (hex) <input data-key readonly></label><br>
+         <label>SHA-256 открытого ключа <input data-fingerprint readonly></label></p>
+      <p data-control hidden><label>Контрольная метка бэкапа <input data-marker readonly></label></p>
+      <button type="button" data-action="refresh">Обновить статус</button>
+      <button type="button" data-action="canary" hidden>Создать канарейку</button>
+      <button type="button" data-action="confirm-backup" hidden>Подтвердить проверку бэкапа и восстановления</button>
+      <button type="button" data-action="tls" hidden>Проверить только TLS</button>
+      <button type="button" data-action="generate" hidden>Сгенерировать ключ</button>
+      <button type="button" data-action="enable-live" hidden>Включить чтение живых реплик</button>
+    </details>
+  </main>
+</body>
+</html>

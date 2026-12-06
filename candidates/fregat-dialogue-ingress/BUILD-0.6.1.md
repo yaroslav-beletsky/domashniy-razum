@@ -1,0 +1,6 @@
+# Диалог 0.6.1 — локальная ARM64-проверка
+
+- `out/fregat-dialogue-ingress-0.6.1.zip` — воспроизводимый архив исходников local App. Повторный `python3 pack.py` дал идентичный ZIP. Контрольные суммы: `out/ARCHIVE-0.6.1.sha256` и `SHA256SUMS` внутри ZIP. 0.6.0 ZIP сохранён без изменений.
+- Из распакованного ZIP — ARM64 Colima, `docker:29.8.2-cli`, `docker buildx build` с `--pull`, платформой, labels и args Supervisor 2026.11.0. Локальный image ID: `sha256:cac4d6e69257bf4d58e840d3d9f3c12f0bb8f196e4d0b9cb4790c29046ba9a0f`. Повторная сборка с `--no-cache` дала побайтово тот же статический ARM64 ELF (хеш **бинарника**, не OCI-метаданных, в `out/ARM64-0.6.1.sha256`). Контейнер стартовал в `locked` с `--network none --read-only` и штатно остановился. Ни Supervisor, ни «Фрегат» этой проверкой не затронуты.
+- Сверить ELF после локальной сборки: из корня кандидата `id=$(docker create --network none dialogue-build-check:0.6.1-arm64)`, `docker cp "$id:/dialogue" ./dialogue-arm64`, `docker rm "$id"`, `shasum -a 256 -c out/ARM64-0.6.1.sha256`. Бинарник не является способом установки.
+- Docker Hub отвечал **локально** при разрешении Go base; на «Фрегате» доступность не проверялась. Единственный предложенный путь обновления — local App source → Reload store → Update того же slug; см. [runbook](RUNBOOK-0.6.1.md).
