@@ -1,0 +1,33 @@
+# Production overlay. Keep feature off until Facade → Gateway history is proven.
+services:
+  agent:
+    environment:
+      # Runtime accepts exactly "1" as true. Enable only via the gated rollout.
+      STATION_DESCRIBE_SCENE_ENABLED: ${STATION_VISION_ENABLE_FLAG:-0}
+      STATION_VISION_SOCKET: /run/station-vision/model.sock
+    group_add: ["31040"]
+    volumes:
+      - type: bind
+        source: ${STATION_VISION_CONFIG_DIR:?set camera registry directory}
+        target: /mnt/station-vision-config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: station-vision-rpc
+        target: /run/station-vision
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: openclaw-station-state
+        target: /mnt/station-vision-outbox
+        read_only: true
+        volume:
+          subpath: media/dahua-outbox
+volumes:
+  station-vision-rpc:
+    external: true
+    name: station-vision-rpc
+  openclaw-station-state:
+    external: true

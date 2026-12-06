@@ -83,7 +83,7 @@ n8n — это **оркестратор/интегратор**. Наш `agent-se
         │  POST /v1/chat/completions (модель agent:<slug>)
         ▼
   ┌──────────────────────┐        OpenAI-совместимый
-  │   agent-service:4100  │◄──── панель: Admin API /admin/* (CRUD, тест SSE)
+  │   agent-service      │◄──── панель: :4101/admin/* (CRUD, тест SSE)
   │  prompt+чипы+voiceClean│
   │  tool-loop ≤3, budget │
   └───────┬───────────────┘

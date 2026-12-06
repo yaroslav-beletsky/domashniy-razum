@@ -1,0 +1,1240 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>station-llm · Колонки (мокап yandex.ru/iot)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      /* Поверхности и текст (из yandex.ru/iot) */
+      --bg-page: #f2f3f5;
+      --bg-card: #ffffff;
+      --bg-card-alt: rgb(243, 242, 250);
+      --bg-code: #191c24;
+      --text-primary: rgba(0, 0, 0, 0.8);
+      --text-primary-pressed: rgba(0, 0, 0, 0.6);
+      --text-secondary: #919cb5;
+      --icon-on-card: #afb9cc;
+      --divider: #e2e4eb;
+
+      /* Акцент Алисы и статусы */
+      --accent: #7a55ff;
+      --accent-hover: #6a45f5;
+      --accent-pressed: #532ea5;
+      --accent-tint: rgba(122, 85, 255, 0.12);
+      --accent-tint-pressed: rgba(122, 85, 255, 0.24);
+      --disabled: #c7ccd9;
+
+      --success: #58c46a;
+      --success-tint: rgba(88, 196, 106, 0.16);
+      --warning: #f76d5e;
+      --warning-tint: rgba(247, 109, 94, 0.16);
+      --attention: #ffb300;
+      --attention-tint: rgba(255, 179, 0, 0.18);
+      --alice-blue: #5786ce;
+      --alice-blue-tint: rgba(87, 134, 206, 0.14);
+
+      /* Радиусы и тени (с синим основанием #002080) */
+      --radius-card: 16px;
+      --radius-inner: 14px;
+      --radius-chip: 9999px;
+      --radius-sm: 10px;
+      --shadow-card: 0 2px 6px rgba(0, 32, 128, 0.04);
+      --shadow-card-hover: 0 8px 24px rgba(0, 32, 128, 0.09);
+      --shadow-floating: 0 4px 24px rgba(0, 32, 128, 0.12);
+
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html {
+      font-size: 16px;
+      background: var(--bg-page);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+    }
+
+    body {
+      min-height: 100svh;
+      display: flex;
+      flex-direction: column;
+      padding-bottom: 76px;
+    }
+
+    /* ---------- ВЕРХНИЙ НАВБАР ---------- */
+    .navbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.9);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      box-shadow: var(--shadow-card);
+      border-bottom: 1px solid rgba(226, 228, 235, 0.6);
+    }
+
+    .navbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      height: 60px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text-primary);
+      font-weight: 600;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #8b68ff 0%, #7a55ff 55%, #532ea5 100%);
+      display: grid;
+      place-items: center;
+      color: #fff;
+      box-shadow: 0 3px 10px rgba(122, 85, 255, 0.3);
+    }
+
+    .brand-sub {
+      font-weight: 400;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    /* Пилюльная навигация по центру */
+    .nav-pills {
+      display: flex;
+      align-items: center;
+      background: var(--bg-page);
+      padding: 4px;
+      border-radius: var(--radius-chip);
+      gap: 2px;
+    }
+
+    .nav-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 14px;
+      border-radius: var(--radius-chip);
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .nav-pill:hover {
+      color: var(--text-primary);
+    }
+
+    .nav-pill.active {
+      background: var(--bg-card);
+      color: var(--accent);
+      box-shadow: var(--shadow-card);
+    }
+
+    /* Чипы здоровья справа */
+    .health-chips {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .health-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius-chip);
+      background: var(--bg-page);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 0 3px var(--success-tint);
+    }
+
+    /* ---------- КОНТЕЙНЕР СТРАНИЦЫ ---------- */
+    .container {
+      max-width: 1120px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 24px 16px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Заголовок + кнопки */
+    .page-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .page-title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+    }
+
+    .page-title {
+      font-size: 24px;
+      line-height: 28px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .page-counter {
+      font-size: 13px;
+      line-height: 16px;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Кнопки «как у Яндекса» */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 16px;
+      border-radius: var(--radius-card);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 20px;
+      font-weight: 500;
+      border: none;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease;
+    }
+
+    .btn:active {
+      transform: scale(0.985);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-primary:active {
+      background: var(--accent-pressed);
+    }
+
+    .btn-secondary {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      box-shadow: var(--shadow-card);
+    }
+
+    .btn-secondary:hover {
+      background: #e9ebf0;
+    }
+
+    .btn-secondary:active {
+      background: #dfe2e8;
+    }
+
+    .btn-tinted {
+      background: var(--accent-tint);
+      color: var(--accent);
+    }
+
+    .btn-tinted:hover {
+      background: rgba(122, 85, 255, 0.18);
+    }
+
+    .btn-tinted:active {
+      background: var(--accent-tint-pressed);
+    }
+
+    /* ---------- ПЛАШКА ЕДИНСТВЕННОГО АГЕНТА ---------- */
+    .agent-banner {
+      background: var(--bg-card);
+      border-radius: var(--radius-card);
+      padding: 14px 18px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border: 1px solid rgba(122, 85, 255, 0.16);
+      background-image: linear-gradient(90deg, rgba(122, 85, 255, 0.06) 0%, rgba(255, 255, 255, 0) 60%);
+    }
+
+    .agent-banner-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .agent-avatar {
+      width: 42px;
+      height: 42px;
+      border-radius: var(--radius-inner);
+      background: var(--accent-tint);
+      display: grid;
+      place-items: center;
+      font-size: 20px;
+      flex-shrink: 0;
+    }
+
+    .agent-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .agent-title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .agent-name {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .agent-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: var(--radius-chip);
+      background: var(--bg-page);
+      color: var(--text-primary);
+    }
+
+    .agent-desc {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    /* ---------- ЧИПЫ-ФИЛЬТРЫ ---------- */
+    .filter-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+
+    .chip-filter {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: var(--radius-chip);
+      border: none;
+      background: var(--bg-card);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      box-shadow: var(--shadow-card);
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .chip-filter:hover {
+      background: #e9ebf0;
+    }
+
+    .chip-filter.active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    /* ---------- СЕТКА КАРТОЧЕК КОЛОНОК ---------- */
+    .stations-grid {
+      display: grid;
+      grid-template-columns: repeat(1, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    @media (min-width: 640px) {
+      .stations-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+    }
+
+    @media (min-width: 1024px) {
+      .stations-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    .station-card {
+      background: var(--bg-card);
+      border-radius: var(--radius-card);
+      padding: 16px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      cursor: pointer;
+      transition: transform 0.18s cubic-bezier(0.25, 0.04, 0, 1.04), box-shadow 0.18s ease;
+      position: relative;
+      outline: none;
+    }
+
+    .station-card:hover {
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-card-hover);
+    }
+
+    .station-card:focus-visible {
+      box-shadow: 0 0 0 3px rgba(122, 85, 255, 0.35), var(--shadow-card);
+    }
+
+    .station-card.is-offline {
+      opacity: 0.72;
+    }
+
+    .card-top {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .device-tile {
+      width: 56px;
+      height: 56px;
+      border-radius: var(--radius-inner);
+      background: var(--bg-page);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .device-tile.tone-hybrid {
+      background: rgba(122, 85, 255, 0.08);
+    }
+
+    .device-tile.tone-llm {
+      background: rgba(88, 196, 106, 0.10);
+    }
+
+    .device-tile.tone-alice {
+      background: rgba(87, 134, 206, 0.10);
+    }
+
+    .card-heading {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .card-title {
+      font-size: 16px;
+      line-height: 20px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .card-subtitle {
+      margin-top: 2px;
+      font-size: 13px;
+      line-height: 16px;
+      color: var(--text-secondary);
+    }
+
+    /* Статус-пилюля в углу карточки */
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: var(--radius-chip);
+      font-size: 12px;
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+
+    .status-online {
+      background: var(--success-tint);
+      color: #237a33;
+    }
+
+    .status-online::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+
+    .status-offline {
+      background: var(--bg-page);
+      color: var(--text-secondary);
+    }
+
+    .status-offline::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--icon-on-card);
+    }
+
+    /* Средний ряд: режим + агент/модель */
+    .card-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-chip);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .mode-hybrid {
+      background: var(--accent-tint);
+      color: var(--accent);
+    }
+
+    .mode-llm {
+      background: var(--success-tint);
+      color: #237a33;
+    }
+
+    .mode-alice {
+      background: var(--alice-blue-tint);
+      color: #3b629e;
+    }
+
+    .agent-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-chip);
+      background: var(--bg-page);
+      color: var(--text-primary);
+      font-size: 12px;
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .agent-chip-model {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Нижний ряд карточки */
+    .card-footer {
+      border-top: 1px solid var(--divider);
+      padding-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .card-meta-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .adb-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-sm);
+      border: none;
+      background: var(--bg-page);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .adb-btn:hover {
+      background: var(--accent-tint);
+      color: var(--accent);
+    }
+
+    .chevron {
+      color: var(--icon-on-card);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      transition: transform 0.15s ease, color 0.15s ease;
+    }
+
+    .station-card:hover .chevron {
+      transform: translateX(2px);
+      color: var(--accent);
+    }
+
+    /* Плитка «Добавить колонку» в конце сетки */
+    .add-card {
+      background: rgba(255, 255, 255, 0.55);
+      border: 1.5px dashed var(--disabled);
+      border-radius: var(--radius-card);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 158px;
+      cursor: pointer;
+      color: var(--text-secondary);
+      transition: all 0.16s ease;
+      text-align: center;
+    }
+
+    .add-card:hover {
+      background: var(--bg-card);
+      border-color: var(--accent);
+      color: var(--accent);
+      box-shadow: var(--shadow-card);
+    }
+
+    .add-circle {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      background: var(--bg-card);
+      box-shadow: var(--shadow-card);
+      display: grid;
+      place-items: center;
+      font-size: 20px;
+      color: var(--accent);
+    }
+
+    /* ---------- ШТОРКА БЫСТРОГО ПРОСМОТРА КОЛОНКИ (КЛИК ПО КАРТОЧКЕ) ---------- */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 16, 48, 0.35);
+      backdrop-filter: blur(3px);
+      z-index: 50;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .drawer-backdrop.open {
+      display: flex;
+    }
+
+    .modal-card {
+      background: var(--bg-card);
+      border-radius: var(--radius-card);
+      box-shadow: var(--shadow-floating);
+      width: 100%;
+      max-width: 520px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      animation: pop 0.18s ease-out;
+    }
+
+    @keyframes pop {
+      from {
+        opacity: 0;
+        transform: translateY(8px) scale(0.98);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+      }
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .close-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      border: none;
+      background: var(--bg-page);
+      color: var(--text-secondary);
+      font-size: 16px;
+      cursor: pointer;
+    }
+
+    .segmented {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      background: var(--bg-page);
+      padding: 4px;
+      border-radius: var(--radius-inner);
+      gap: 4px;
+    }
+
+    .seg-btn {
+      height: 38px;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .seg-btn.active {
+      background: var(--accent);
+      color: #ffffff;
+      box-shadow: var(--shadow-card);
+    }
+
+    .terminal-preview {
+      background: var(--bg-code);
+      color: #d6deeb;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      padding: 12px 14px;
+      border-radius: var(--radius-inner);
+    }
+
+    .terminal-preview .ts {
+      color: #637777;
+    }
+
+    .terminal-preview .ok {
+      color: #58c46a;
+    }
+
+    .terminal-preview .violet {
+      color: #b39aff;
+    }
+
+    /* ---------- МОБИЛЬНЫЙ ТАБ-БАР ---------- */
+    .mobile-tabbar {
+      position: fixed;
+      inset: auto 0 0 0;
+      height: 58px;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--divider);
+      display: flex;
+      z-index: 40;
+    }
+
+    .tabbar-item {
+      flex: 1;
+      border: none;
+      background: transparent;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .tabbar-item.active {
+      color: var(--accent);
+    }
+
+    @media (min-width: 768px) {
+      body {
+        padding-bottom: 0;
+      }
+      .mobile-tabbar {
+        display: none;
+      }
+    }
+
+    @media (max-width: 767px) {
+      .nav-pills,
+      .brand-sub {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- ВЕРХНИЙ НАВБАР -->
+  <header class="navbar">
+    <div class="navbar-inner">
+      <a href="#stations" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v18M8 7v10M16 7v10M4 11v2M20 11v2"/>
+          </svg>
+        </span>
+        <span>station-llm</span>
+        <span class="brand-sub">· Умный дом</span>
+      </a>
+
+      <nav class="nav-pills" aria-label="Разделы панели">
+        <button class="nav-pill active" type="button" onclick="switchNav(this, 'Колонки')">Колонки</button>
+        <button class="nav-pill" type="button" onclick="switchNav(this, 'Агент')">Агент</button>
+        <button class="nav-pill" type="button" onclick="switchNav(this, 'Монитор')">Монитор</button>
+      </nav>
+
+      <div class="health-chips" aria-label="Статус сервисов">
+        <span class="health-chip" title="LiteLLM на Mac mini (192.168.88.207)">
+          <span class="dot"></span>LiteLLM 38 мс
+        </span>
+        <span class="health-chip" title="Локальный голосовой контур">
+          <span class="dot"></span>голос 14 мс
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ОСНОВНОЙ КОНТЕНТ -->
+  <main class="container">
+    <div class="page-header">
+      <div class="page-title-group">
+        <h1 class="page-title">Колонки</h1>
+        <span class="page-counter">3 в сети · 1 не в сети</span>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-secondary" type="button" onclick="pulseRefresh(this)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>
+          </svg>
+          Обновить
+        </button>
+        <button class="btn btn-primary" type="button" onclick="openModal('Мастер подключения', 'Поиск новой Станции в подсети 192.168.88.* → установка моста → автопривязка к агенту «Домовой».', 'hybrid', '192.168.88.—')">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          Добавить колонку
+        </button>
+      </div>
+    </div>
+
+    <!-- ПЛАШКА ЕДИНОГО АГЕНТА -->
+    <section class="agent-banner" aria-label="Единый агент">
+      <div class="agent-banner-left">
+        <div class="agent-avatar" aria-hidden="true">🏠</div>
+        <div class="agent-info">
+          <div class="agent-title-row">
+            <span class="agent-name">Агент «Домовой»</span>
+            <span class="agent-pill">claude-sonnet-4-5</span>
+            <span class="agent-pill">4 MCP</span>
+          </div>
+          <p class="agent-desc">Один агент на все колонки дома: режимы «Гибрид» и «Своя модель» всегда отвечают через него</p>
+        </div>
+      </div>
+      <button class="btn btn-tinted" type="button" onclick="openModal('Агент «Домовой»', 'Единый агент для всех Станций: персона, системный промпт с переменными {{room}} и {{time}}, основная/запасная модель LiteLLM и тумблеры MCP.', 'hybrid', 'agent:domovoy')">
+        Настроить агента →
+      </button>
+    </section>
+
+    <!-- ФИЛЬТРЫ (ЧИПЫ) -->
+    <div class="filter-row" role="tablist" aria-label="Фильтр колонок">
+      <button class="chip-filter active" type="button" onclick="filterCards('all', this)">Все · 4</button>
+      <button class="chip-filter" type="button" onclick="filterCards('online', this)">В сети · 3</button>
+      <button class="chip-filter" type="button" onclick="filterCards('hybrid', this)">Гибрид · 2</button>
+      <button class="chip-filter" type="button" onclick="filterCards('llm', this)">Своя модель · 1</button>
+      <button class="chip-filter" type="button" onclick="filterCards('offline', this)">Не в сети · 1</button>
+    </div>
+
+    <!-- СЕТКА КАРТОЧЕК КОЛОНОК -->
+    <section class="stations-grid" aria-label="Список колонок">
+      <!-- Карточка 1: Гостиная (Online, Гибрид) -->
+      <article
+        class="station-card"
+        tabindex="0"
+        data-state="online"
+        data-mode="hybrid"
+        onclick="openModal('Гостиная', 'Яндекс Станция Макс · прошивка 2.104 · мост 0.4.2 (PID 4812)', 'hybrid', '192.168.88.54')"
+      >
+        <div class="card-top">
+          <div class="device-tile tone-hybrid" aria-hidden="true">
+            <svg width="34" height="40" viewBox="0 0 34 40" fill="none">
+              <rect x="6" y="4" width="22" height="32" rx="6" fill="#ffffff" stroke="#7a55ff" stroke-width="1.8"/>
+              <ellipse cx="17" cy="9" rx="7" ry="2.2" fill="#7a55ff" fill-opacity="0.25" stroke="#7a55ff" stroke-width="1.4"/>
+              <line x1="11" y1="22" x2="23" y2="22" stroke="#c7ccd9" stroke-width="1.4" stroke-linecap="round"/>
+              <line x1="11" y1="26" x2="23" y2="26" stroke="#c7ccd9" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="card-heading">
+            <h2 class="card-title">Гостиная</h2>
+            <p class="card-subtitle">Станция Макс · голос ermil</p>
+          </div>
+          <span class="status-pill status-online">В сети</span>
+        </div>
+
+        <div class="card-badges">
+          <span class="mode-pill mode-hybrid">Гибрид</span>
+          <span class="agent-chip">
+            <span>🏠 Домовой</span>
+            <span class="agent-chip-model">· sonnet-4-5</span>
+          </span>
+        </div>
+
+        <div class="card-footer">
+          <div class="card-meta-left">
+            <span>192.168.88.54</span>
+          </div>
+          <div class="card-actions">
+            <button
+              class="adb-btn"
+              type="button"
+              title="Открыть ADB-консоль"
+              onclick="event.stopPropagation(); openModal('Гостиная · ADB-консоль', 'Прямой вход по якорю /stations/living#adb', 'hybrid', '192.168.88.54:5555')"
+            >&gt;_</button>
+            <span class="chevron" aria-hidden="true">→</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Карточка 2: Кабинет (Online, Своя модель LLM) -->
+      <article
+        class="station-card"
+        tabindex="0"
+        data-state="online"
+        data-mode="llm"
+        onclick="openModal('Кабинет', 'Яндекс Станция 2 · прошивка 2.104 · мост 0.4.2 (PID 3910)', 'llm', '192.168.88.62')"
+      >
+        <div class="card-top">
+          <div class="device-tile tone-llm" aria-hidden="true">
+            <svg width="34" height="40" viewBox="0 0 34 40" fill="none">
+              <path d="M8 6h18l2 29H6L8 6z" fill="#ffffff" stroke="#58c46a" stroke-width="1.8" stroke-linejoin="round"/>
+              <rect x="9" y="6" width="16" height="3.5" rx="1.75" fill="#58c46a"/>
+            </svg>
+          </div>
+          <div class="card-heading">
+            <h2 class="card-title">Кабинет</h2>
+            <p class="card-subtitle">Станция 2 · голос zahar</p>
+          </div>
+          <span class="status-pill status-online">В сети</span>
+        </div>
+
+        <div class="card-badges">
+          <span class="mode-pill mode-llm">Своя модель</span>
+          <span class="agent-chip">
+            <span>🏠 Домовой</span>
+            <span class="agent-chip-model">· sonnet-4-5</span>
+          </span>
+        </div>
+
+        <div class="card-footer">
+          <div class="card-meta-left">
+            <span>192.168.88.62</span>
+          </div>
+          <div class="card-actions">
+            <button
+              class="adb-btn"
+              type="button"
+              title="Открыть ADB-консоль"
+              onclick="event.stopPropagation(); openModal('Кабинет · ADB-консоль', 'Прямой вход по якорю /stations/office#adb', 'llm', '192.168.88.62:5555')"
+            >&gt;_</button>
+            <span class="chevron" aria-hidden="true">→</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Карточка 3: Кухня (Online, Гибрид) -->
+      <article
+        class="station-card"
+        tabindex="0"
+        data-state="online"
+        data-mode="hybrid"
+        onclick="openModal('Кухня', 'Яндекс Станция Мини · прошивка 2.101 · мост 0.4.2 (PID 2190)', 'hybrid', '192.168.88.71')"
+      >
+        <div class="card-top">
+          <div class="device-tile tone-hybrid" aria-hidden="true">
+            <svg width="34" height="40" viewBox="0 0 34 40" fill="none">
+              <rect x="5" y="13" width="24" height="18" rx="9" fill="#ffffff" stroke="#7a55ff" stroke-width="1.8"/>
+              <ellipse cx="17" cy="17" rx="7" ry="2" fill="#7a55ff" fill-opacity="0.3" stroke="#7a55ff" stroke-width="1.3"/>
+            </svg>
+          </div>
+          <div class="card-heading">
+            <h2 class="card-title">Кухня</h2>
+            <p class="card-subtitle">Станция Мини · голос oksana@good</p>
+          </div>
+          <span class="status-pill status-online">В сети</span>
+        </div>
+
+        <div class="card-badges">
+          <span class="mode-pill mode-hybrid">Гибрид</span>
+          <span class="agent-chip">
+            <span>🏠 Домовой</span>
+            <span class="agent-chip-model">· sonnet-4-5</span>
+          </span>
+        </div>
+
+        <div class="card-footer">
+          <div class="card-meta-left">
+            <span>192.168.88.71</span>
+          </div>
+          <div class="card-actions">
+            <button
+              class="adb-btn"
+              type="button"
+              title="Открыть ADB-консоль"
+              onclick="event.stopPropagation(); openModal('Кухня · ADB-консоль', 'Прямой вход по якорю /stations/kitchen#adb', 'hybrid', '192.168.88.71:5555')"
+            >&gt;_</button>
+            <span class="chevron" aria-hidden="true">→</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Карточка 4: Детская (Offline, последняя — Алиса) -->
+      <article
+        class="station-card is-offline"
+        tabindex="0"
+        data-state="offline"
+        data-mode="alice"
+        onclick="openModal('Детская (не в сети)', 'Показаны последние известные настройки до отключения питания.', 'alice', '192.168.88.83')"
+      >
+        <div class="card-top">
+          <div class="device-tile" aria-hidden="true">
+            <svg width="34" height="40" viewBox="0 0 34 40" fill="none">
+              <rect x="6" y="15" width="22" height="16" rx="8" fill="#ffffff" stroke="#afb9cc" stroke-width="1.8"/>
+              <ellipse cx="17" cy="19" rx="6" ry="1.8" stroke="#afb9cc" stroke-width="1.3"/>
+            </svg>
+          </div>
+          <div class="card-heading">
+            <h2 class="card-title">Детская</h2>
+            <p class="card-subtitle">Станция Лайт · штатный голос</p>
+          </div>
+          <span class="status-pill status-offline">Не в сети</span>
+        </div>
+
+        <div class="card-badges">
+          <span class="mode-pill mode-alice">Алиса</span>
+          <span class="agent-chip">
+            <span class="agent-chip-model">была: Домовой · sonnet-4-5</span>
+          </span>
+        </div>
+
+        <div class="card-footer">
+          <div class="card-meta-left">
+            <span>192.168.88.83</span>
+          </div>
+          <div class="card-actions">
+            <button
+              class="adb-btn"
+              type="button"
+              title="Открыть ADB-консоль"
+              onclick="event.stopPropagation(); openModal('Детская · ADB-консоль', 'Колонка недоступна по сети', 'alice', '192.168.88.83:5555')"
+            >&gt;_</button>
+            <span class="chevron" aria-hidden="true">→</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- Плитка добавления новой колонки -->
+      <div
+        class="add-card"
+        role="button"
+        tabindex="0"
+        onclick="openModal('Мастер подключения', 'Подключить ещё одну Станцию к локальному мосту и агенту «Домовой».', 'hybrid', '192.168.88.*')"
+      >
+        <div class="add-circle">+</div>
+        <div style="font-size: 14px; font-weight: 500; color: var(--text-primary)">Добавить колонку</div>
+        <div style="font-size: 12px">ADB · мост · голос · агент</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ИНТЕРАКТИВНОЕ ОКНО ПРОСМОТРА КАРТОЧКИ КОЛОНКИ -->
+  <div class="drawer-backdrop" id="backdrop" onclick="if(event.target===this) closeModal()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="m-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="m-title" style="font-size: 20px; font-weight: 700">Гостиная</h2>
+          <p id="m-sub" style="font-size: 13px; color: var(--text-secondary); margin-top: 2px"></p>
+        </div>
+        <button class="close-btn" type="button" aria-label="Закрыть" onclick="closeModal()">✕</button>
+      </div>
+
+      <div>
+        <div style="font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; font-weight: 500">
+          Режим колонки (меняется на странице `/stations/[id]`)
+        </div>
+        <div class="segmented" id="m-seg">
+          <button class="seg-btn" data-m="alice" type="button" onclick="selectMode('alice')">Алиса</button>
+          <button class="seg-btn active" data-m="hybrid" type="button" onclick="selectMode('hybrid')">Гибрид</button>
+          <button class="seg-btn" data-m="llm" type="button" onclick="selectMode('llm')">Своя модель</button>
+        </div>
+      </div>
+
+      <div style="background: var(--bg-card-alt); border-radius: var(--radius-inner); padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px">
+        <div style="font-size: 13px">
+          <span style="color: var(--text-secondary)">Агент:</span>
+          <strong style="margin-left: 4px">🏠 Домовой</strong>
+          <span style="font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary)"> · claude-sonnet-4-5</span>
+        </div>
+        <span style="font-size: 12px; color: var(--accent); font-weight: 500">Единый для всех</span>
+      </div>
+
+      <div class="terminal-preview">
+        <div><span class="ts">19:42:08</span> <span class="ok">[bridge]</span> connected to <span id="m-ip">192.168.88.54</span></div>
+        <div><span class="ts">19:42:11</span> <span class="violet">[agent:domovoy]</span> model=claude-sonnet-4-5 · tts=ermil</div>
+        <div><span class="ts">19:42:12</span> <span class="ok">[healthy]</span> 응답 410 ms · stream ready</div>
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; gap: 8px">
+        <button class="btn btn-secondary" type="button" onclick="closeModal()">Закрыть</button>
+        <button class="btn btn-primary" type="button" onclick="closeModal()">Открыть страницу →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- МОБИЛЬНЫЙ ТАБ-БАР -->
+  <nav class="mobile-tabbar" aria-label="Мобильная навигация">
+    <button class="tabbar-item active" type="button">
+      <span>🔊</span>
+      <span>Колонки</span>
+    </button>
+    <button class="tabbar-item" type="button" onclick="openModal('Агент «Домовой»', 'Переход на /agent', 'hybrid', 'agent:domovoy')">
+      <span>🏠</span>
+      <span>Агент</span>
+    </button>
+    <button class="tabbar-item" type="button" onclick="openModal('Монитор логов', 'Переход на /monitor (SSE tail -f)', 'hybrid', 'stand .23')">
+      <span>📟</span>
+      <span>Монитор</span>
+    </button>
+  </nav>
+
+  <script>
+    function filterCards(filter, btn) {
+      document.querySelectorAll('.chip-filter').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('.station-card').forEach((card) => {
+        const state = card.getAttribute('data-state');
+        const mode = card.getAttribute('data-mode');
+        const show =
+          filter === 'all' ||
+          (filter === 'online' && state === 'online') ||
+          (filter === 'offline' && state === 'offline') ||
+          filter === mode;
+        card.style.display = show ? 'flex' : 'none';
+      });
+    }
+
+    function openModal(title, sub, mode, ip) {
+      document.getElementById('m-title').textContent = title;
+      document.getElementById('m-sub').textContent = sub;
+      document.getElementById('m-ip').textContent = ip;
+      selectMode(mode);
+      document.getElementById('backdrop').classList.add('open');
+    }
+
+    function closeModal() {
+      document.getElementById('backdrop').classList.remove('open');
+    }
+
+    function selectMode(mode) {
+      document.querySelectorAll('#m-seg .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.getAttribute('data-m') === mode);
+      });
+    }
+
+    function switchNav(btn, name) {
+      document.querySelectorAll('.nav-pill').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      if (name !== 'Колонки') {
+        openModal(name, 'Демонстрация переключения раздела в мокапе главной страницы.', 'hybrid', 'station-llm');
+      }
+    }
+
+    function pulseRefresh(btn) {
+      btn.style.opacity = '0.6';
+      setTimeout(() => {
+        btn.style.opacity = '1';
+      }, 300);
+    }
+  </script>
+</body>
+</html>

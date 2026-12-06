@@ -1,0 +1,19 @@
+# Production Gateway overlay; apply only in the approved window.
+services:
+  openclaw-gateway:
+    volumes:
+      - type: bind
+        source: ${STATION_VISION_PLUGIN_DIR:?set verified plugin directory}
+        target: /opt/station/plugins/station-vision-model
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: station-vision-rpc
+        target: /run/station-vision
+        volume:
+          nocopy: true
+volumes:
+  station-vision-rpc:
+    external: true
+    name: station-vision-rpc

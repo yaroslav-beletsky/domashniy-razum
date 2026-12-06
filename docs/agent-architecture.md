@@ -21,7 +21,7 @@
 ## Поток запроса
 
 ```
-Колонка → quasar-bridge → agent-service:4100
+Колонка → quasar-bridge → Mac mini:4100 → agent-service:4110
                               │  model = agent:<slug>?
                 ┌─────────────┴───────────────┐
                нет                           да
@@ -108,10 +108,10 @@ Admin API (`/admin/*`, Bearer `AGENT_ADMIN_TOKEN`):
 
 ## Безопасность
 
-- Admin: `Bearer AGENT_ADMIN_TOKEN`, сравнение через `crypto.timingSafeEqual`; без токена — 503.
+- Admin: порт `4101`, три независимых bearer по ролям; без токена — 401.
 - Ключи колонок: формат `sk-station-<device>-<hex>`, в БД хранится HMAC-sha256 с pepper;
   plaintext выдаётся только при выпуске.
 - Секреты MCP живут в `mcp.env` (0600); наружу — только `{name, set}`.
 - stdio MCP — только образы из `MCP_STDIO_ALLOW`, запуск в sandbox-контейнере в сети `home`.
-- Сервис слушает порт `4100` (в docker-сети `home`, публикуется `4100:4100`), healthcheck `/health`,
+- Голосовые маршруты и `/health` слушают `4110` (публикуется `4100:4110`); Facade слушает внутренний `4100`,
   `restart: unless-stopped`. Ключи и секреты не логируются; audit пишет метаданные без значений.

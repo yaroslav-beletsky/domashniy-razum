@@ -1,0 +1,20 @@
+services:
+  agent-service:
+    group_add: ["31040"]
+    environment:
+      STATION_DESCRIBE_SCENE_ENABLED: ${STATION_DESCRIBE_SCENE_ENABLED:-0}
+      STATION_VISION_SOCKET: /run/station-vision/model.sock
+      STATION_VISION_DAHUA_URL: ${STATION_VISION_DAHUA_URL:?use isolated mock MCP}
+    volumes:
+      - ./config:/mnt/station-vision-config:ro
+      - ${STATION_VISION_TEST_OUTBOX:?use fixture directory}:/mnt/station-vision-outbox:ro
+      - type: volume
+        source: station-vision-rpc
+        target: /run/station-vision
+        read_only: true
+        volume:
+          nocopy: true
+volumes:
+  station-vision-rpc:
+    external: true
+    name: ${STATION_VISION_TEST_RPC_VOLUME:?use isolated named volume}

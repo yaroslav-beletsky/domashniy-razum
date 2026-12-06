@@ -1,0 +1,5 @@
+{
+  "id": "station-vision-model",
+  "activation": { "onStartup": true },
+  "configSchema": { "type": "object", "additionalProperties": false }
+}
