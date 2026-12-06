@@ -12,6 +12,7 @@ custom_components/.venv/
 **/__pycache__/
 *.pyc
 /.tmp-hubcap/
+/.tmp/
 
 # dependencies
 node_modules/
@@ -22,6 +23,7 @@ node_modules/
 .next/
 out/
 dist/
+/agent-service/dist-marker-min/
 build/
 coverage/
 .turbo/
@@ -60,6 +62,7 @@ voice-chain/models/
 voice-chain/**/gigaam*/
 voice-chain/**/piper*/
 voice-chain/**/sherpa*/
+training/**/*.pt
 
 # local OpenCode session backups (may contain host-specific config)
 opencode.json.bak-*
