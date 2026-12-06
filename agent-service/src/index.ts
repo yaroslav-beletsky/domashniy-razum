@@ -1,41 +1,40 @@
-import express from "express";
 import { config, assertBootConfig } from "./config.js";
 import { loadSecrets } from "./secrets.js";
 import { audit } from "./db.js";
-import { dataRouter } from "./routes/data.js";
-import { adminRouter } from "./routes/admin.js";
+import { createApps } from "./http-apps.js";
+import { assertDryRunRouteConfig } from "./dryrun-route.js";
+import { assertMarkerConfig } from "./marker.js";
 import { startHealthLoop, closeAll } from "./mcp/pool.js";
+import { initOwnerMcp, closeOwnerConns } from "./mcp/owner-registry.js";
+import { startStationMonitor } from './notify/station-monitor.js';
+import { startYandexHouseholdCache } from './mcp/yandex-iot.js';
 
 assertBootConfig();
 loadSecrets();
+// Адресный dry_run маршрут: включённый, но битый конфиг (не-TLS upstream,
+// нет ключа/станции) — fail-closed, сервис не стартует. Off — no-op.
+assertDryRunRouteConfig();
+// Marker-only режим: те же требования fail-closed. Off — no-op.
+assertMarkerConfig();
+const stopHouseholdCache = config.quasarIotToken ? startYandexHouseholdCache() : () => {};
 
-const app = express();
-app.use(express.json({ limit: "4mb" }));
-
-app.use((req, res, next) => {
-  res.setHeader("X-Service", "station-llm-agent");
-  next();
-});
-
-app.use(dataRouter);
-app.use("/admin", adminRouter);
-
-app.use((_req, res) => {
-  res.status(404).json({ error: { message: "not found", type: "not_found" } });
-});
-
-app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error("[http]", err);
-  res.status(500).json({ error: { message: "internal error", type: "server_error" } });
-});
-
-const server = app.listen(config.port, config.host, () => {
+const { voice, facade, admin } = createApps();
+const server = voice.listen(config.port, config.host, () => {
   console.log(`[agent-service] listening on ${config.host}:${config.port}`);
-  console.log(`[agent-service] litellm: ${config.litellmBaseUrl}`);
   audit("boot", { port: config.port });
 });
+const facadeServer = facade.listen(config.facadePort, '0.0.0.0', () => {
+  console.log(`[agent-service] Facade listening on Docker port ${config.facadePort}`);
+});
+const adminServer = admin.listen(config.adminPort, config.adminHost, () => {
+  console.log(`[agent-service] admin listening on ${config.adminHost}:${config.adminPort}`);
+});
 
-startHealthLoop(config.healthIntervalMs);
+// MCP_ENABLED=0 — глобальный рубильник: DB-режим health-луп не стартует,
+// file mode не инициализируется (watcher/соединений нет).
+if (config.mcpEnabled) startHealthLoop(config.healthIntervalMs);
+initOwnerMcp();
+startStationMonitor();
 
 let shuttingDown = false;
 async function shutdown(sig: string) {
@@ -43,7 +42,11 @@ async function shutdown(sig: string) {
   shuttingDown = true;
   console.log(`[agent-service] ${sig}: shutting down`);
   server.close();
+  facadeServer.close();
+  adminServer.close();
+  stopHouseholdCache();
   await closeAll().catch(() => {});
+  await closeOwnerConns().catch(() => {});
   process.exit(0);
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));

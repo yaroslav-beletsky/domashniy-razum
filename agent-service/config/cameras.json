@@ -1,0 +1,10 @@
+[
+  {"camera_id":"nvr-1","recorder_id":"nvr","channel":1,"room_id":null,"enabled":false},
+  {"camera_id":"nvr-2","recorder_id":"nvr","channel":2,"room_id":null,"enabled":true},
+  {"camera_id":"nvr-3","recorder_id":"nvr","channel":3,"room_id":null,"enabled":true},
+  {"camera_id":"nvr-4","recorder_id":"nvr","channel":4,"room_id":null,"enabled":true},
+  {"camera_id":"nvr-5","recorder_id":"nvr","channel":5,"room_id":null,"enabled":true},
+  {"camera_id":"nvr-6","recorder_id":"nvr","channel":6,"room_id":"кабинет","enabled":true},
+  {"camera_id":"nvr-7","recorder_id":"nvr","channel":7,"room_id":null,"enabled":true},
+  {"camera_id":"nvr-8","recorder_id":"nvr","channel":8,"room_id":null,"enabled":true}
+]

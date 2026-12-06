@@ -1,12 +1,14 @@
 import type { AgentRow } from "../db.js";
 import { agentToolsEnabled } from "../db.js";
-import { cachedTools, listServers, refreshServer, callTool, resolveToolName, type ToolCallOutcome } from "./pool.js";
+import { cachedTools, listServers, refreshServer, callTool, resolveToolName, isRetiredHomeTool, type ToolCallOutcome } from "./pool.js";
 import { compress } from "./tools.js";
+import { BUILTIN_TOOLS, type ToolContext } from "./builtins.js";
 
 export interface AgentToolSpec {
   type: "function";
   function: { name: string; description: string; parameters: unknown };
-  call: (args: unknown, timeoutMs: number) => Promise<ToolCallOutcome>;
+  // ctx — контекст запроса (станция); получают только встроенные инструменты, MCP его не видит.
+  call: (args: unknown, timeoutMs: number, ctx?: ToolContext) => Promise<ToolCallOutcome>;
 }
 
 export const BUILTIN_DATETIME = {
@@ -48,11 +50,16 @@ export async function collectTools(agent: AgentRow): Promise<AgentToolSpec[]> {
   if (all || enabled.includes(BUILTIN_DATETIME.function.name)) {
     specs.push(BUILTIN_DATETIME);
   }
+  for (const t of BUILTIN_TOOLS) {
+    if (all || enabled.includes(t.function.name)) {
+      specs.push(t);
+    }
+  }
 
   const servers = listServers().filter((s) => s.enabled);
   for (const server of servers) {
     let tools = cachedTools(server);
-    if (tools.length === 0) {
+    if (tools.length === 0 || !tools.some(t => t.readOnly !== undefined)) {
       try {
         tools = await refreshServer(server.id);
       } catch {
@@ -60,6 +67,7 @@ export async function collectTools(agent: AgentRow): Promise<AgentToolSpec[]> {
       }
     }
     for (const t of tools) {
+      if (t.readOnly !== true || isRetiredHomeTool(t.name) || isRetiredHomeTool(t.tool)) continue;
       if (!all && !enabled.includes(t.name)) continue;
       specs.push({
         type: "function",

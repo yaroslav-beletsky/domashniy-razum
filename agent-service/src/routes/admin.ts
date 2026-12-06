@@ -1,12 +1,106 @@
-import { Router } from "express";
+import { Router, json } from "express";
 import { db, audit, deleteSession, type AgentRow, type McpServerRow, type StationRow } from "../db.js";
 import { requireAdmin, generateStationKey, hashStationKey } from "../auth.js";
+import { CURSOR_RE, realtimeEnabled, serveTurnStream } from '../voice/realtime.js';
 import { setSecret, secretNamesOnly, listSecretNames } from "../secrets.js";
 import { refreshServer, cachedTools, getServer, listServers } from "../mcp/pool.js";
+import { ownerMcpView } from "../mcp/owner-registry.js";
+import { config } from "../config.js";
+import { ALFRED_MODES, type AlfredMode } from "../alfred/types.js";
+import { BRAIN_MODES } from "../brain/modes.js";
+import {
+  getStationConfig, saveStationConfig, configHistory, stationConfigFromEnv,
+  ConfigConflict, ConfigInvalid, type ConfigPatch, type StationConfigSnapshot,
+} from "../station-config.js";
 import { runAgent } from "../loop/runner.js";
+import { executeYandexService, probeYandexStation, stationDeviceIp, testYandexSpeech } from "../lanes/yandex-service.js";
+import { runStationPower } from "../station-power.js";
+import { getVoiceSettings, getStationVoiceBudget, validVoiceBudget } from '../voice/budget.js';
+import { armVoiceProbe, disarmVoiceProbe, normalizeVoiceProbeTrigger, PROBE_MIN_S, PROBE_MAX_S, PROBE_MAX_ATTEMPTS } from '../voice/probe.js';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
+adminRouter.use(json({ limit: '4mb' }));
+adminRouter.get('/home/status', (_req, res) => {
+  res.json({ provider: config.homeProvider });
+});
+
+const writeVoiceDefault = db.prepare('UPDATE voice_settings SET default_budget_s = ? WHERE id = 1');
+const writeVoiceOverride = db.prepare('UPDATE stations SET voice_budget_s = ? WHERE id = ?');
+const onlyField = (body: unknown, key: string) => !!body && typeof body === 'object' && !Array.isArray(body)
+  && Object.keys(body).length === 1 && Object.hasOwn(body, key);
+const stationId = (id: string) => /^[1-9]\d{0,14}$/.test(id) ? Number(id) : 0;
+
+adminRouter.get('/voice-settings', (_req, res) => { res.json(getVoiceSettings()); });
+adminRouter.patch('/voice-settings', (req, res) => {
+  const value = req.body?.default_budget_s;
+  if (!onlyField(req.body, 'default_budget_s') || !validVoiceBudget(value)) {
+    res.status(400).json({ error: 'default_budget_s must be an integer within the allowed range' }); return;
+  }
+  writeVoiceDefault.run(value);
+  audit('admin.voice_settings', { default_budget_s: value });
+  res.json(getVoiceSettings());
+});
+
+adminRouter.get('/stations/:id/voice-budget', (req, res) => {
+  const settings = getStationVoiceBudget(stationId(req.params.id));
+  if (!settings) { res.sendStatus(404); return; }
+  res.json(settings);
+});
+adminRouter.patch('/stations/:id/voice-budget', (req, res) => {
+  const id = stationId(req.params.id);
+  const value = req.body?.override_s;
+  if (!onlyField(req.body, 'override_s') || (value !== null && !validVoiceBudget(value))) {
+    res.status(400).json({ error: 'override_s must be null or an integer within the allowed range' }); return;
+  }
+  if (!writeVoiceOverride.run(value, id).changes) { res.sendStatus(404); return; }
+  audit('admin.station.voice_budget', { override_s: value }, id);
+  res.json(getStationVoiceBudget(id));
+});
+
+adminRouter.patch('/stations/:id/voice-delay-probe', (req, res) => {
+  const id = stationId(req.params.id);
+  if (!getStationVoiceBudget(id)) { res.sendStatus(404); return; }
+  const { delays_s: delays, trigger } = req.body ?? {};
+  if (onlyField(req.body, 'delays_s') && delays === null) {
+    disarmVoiceProbe(id);
+    audit('admin.station.voice_probe_disarmed', undefined, id);
+    res.sendStatus(204); return;
+  }
+  if (Object.keys(req.body ?? {}).length !== 2 || !Array.isArray(delays) || delays.length < 1 || delays.length > PROBE_MAX_ATTEMPTS
+    || delays.some(n => !Number.isInteger(n) || n < PROBE_MIN_S || n > PROBE_MAX_S)
+    || typeof trigger !== 'string' || trigger.length > 160 || !/[\p{L}\p{N}]/u.test(normalizeVoiceProbeTrigger(trigger))) {
+    res.status(400).json({ error: 'send {delays_s: integer[1..40] (each 8..30), trigger: string} or {delays_s:null}' }); return;
+  }
+  const sequence = armVoiceProbe(id, delays, trigger.trim());
+  audit('admin.station.voice_probe_armed', { sequence_id: sequence.sequence_id, delays_s: delays }, id);
+  res.json(sequence);
+});
+
+const qTurnStation = db.prepare('SELECT 1 FROM stations WHERE id = ?');
+adminRouter.get('/stations/:id/turn-stream', (req, res) => {
+  if (!realtimeEnabled()) { res.sendStatus(404); return; }
+  const station = Number(req.params.id);
+  if (!/^[1-9]\d{0,9}$/.test(req.params.id) || station > 2_147_483_647 || !qTurnStation.get(station)) {
+    res.sendStatus(404); return;
+  }
+  const cursor = req.get('Last-Event-ID');
+  if (cursor !== undefined && (!CURSOR_RE.test(cursor) || !Number.isSafeInteger(Number(cursor.split('.').at(-1))))) { res.sendStatus(400); return; }
+  serveTurnStream(station, cursor, res);
+});
+
+/** File mode MCP (ЭТАП 2): файл — канонический источник, DB/admin — read-only. */
+function mcpFileMode(): boolean {
+  return config.mcpEnabled && !!config.mcpServersFile;
+}
+function mcpFileModeConflict(res: import("express").Response): void {
+  res.status(409).json({
+    error: {
+      message: `MCP file mode активен: серверы управляются файлом ${config.mcpServersFile}; /admin/mcp — только чтение`,
+      type: "conflict",
+    },
+  });
+}
 
 const AGENT_FIELDS = [
   "slug", "system_prompt", "model", "fallback_model", "tools_enabled",
@@ -191,7 +285,14 @@ adminRouter.get("/mcp", (_req, res) => {
   })));
 });
 
+// Диагностика file mode: версия/статус серверов/имена tools/omitted —
+// read-only, без значений env и секретов.
+adminRouter.get("/mcp/owner", (_req, res) => {
+  res.json(ownerMcpView());
+});
+
 adminRouter.post("/mcp", (req, res) => {
+  if (mcpFileMode()) return mcpFileModeConflict(res);
   try {
     const fields = parseMcpBody(req.body ?? {}, false);
     const r = db.prepare(
@@ -206,6 +307,7 @@ adminRouter.post("/mcp", (req, res) => {
 });
 
 adminRouter.patch("/mcp/:id", (req, res) => {
+  if (mcpFileMode()) return mcpFileModeConflict(res);
   const s = getServer(Number(req.params.id));
   if (!s) return res.status(404).json({ error: { message: "not found", type: "not_found" } });
   try {
@@ -220,6 +322,7 @@ adminRouter.patch("/mcp/:id", (req, res) => {
 });
 
 adminRouter.delete("/mcp/:id", (req, res) => {
+  if (mcpFileMode()) return mcpFileModeConflict(res);
   const s = getServer(Number(req.params.id));
   if (!s) return res.status(404).json({ error: { message: "not found", type: "not_found" } });
   db.prepare("DELETE FROM mcp_servers WHERE id = ?").run(s.id);
@@ -228,6 +331,7 @@ adminRouter.delete("/mcp/:id", (req, res) => {
 });
 
 adminRouter.post("/mcp/:id/refresh", async (req, res) => {
+  if (mcpFileMode()) return mcpFileModeConflict(res);
   try {
     const tools = await refreshServer(Number(req.params.id));
     res.json({ status: "ok", tools: tools.length });
@@ -276,11 +380,63 @@ function cleanStationLabel(v: unknown): string | null | undefined {
 
 adminRouter.get("/stations", (_req, res) => {
   const rows = db.prepare(`
-    SELECT s.id, s.device, s.agent_id, s.name, s.room, s.created_at,
+    SELECT s.id, s.device, s.agent_id, s.name, s.room, s.alfred_mode, s.brain, s.created_at,
            a.slug AS agent_slug, s.key_hash IS NOT NULL AS has_key
     FROM stations s LEFT JOIN agents a ON a.id = s.agent_id ORDER BY s.id
   `).all() as any[];
   res.json(rows);
+});
+
+// ID must already exist in agent-service. No raw target, URL or free-form tool calls.
+adminRouter.get("/stations/:id/local-control", async (req, res, next) => {
+  const station = loadStation(req);
+  if (!station || !stationDeviceIp(station.device)) return res.status(404).json({ error: "Колонка не найдена" });
+  try {
+    res.json(await probeYandexStation(station));
+  } catch (e) { next(e); }
+});
+
+// Две фиксированные команды питания. Тело не читается: действие только в пути.
+adminRouter.post("/stations/:id/reboot", async (req, res, next) => {
+  await stationPower(req, res, next, "reboot");
+});
+
+adminRouter.post("/stations/:id/restart-bridge", async (req, res, next) => {
+  await stationPower(req, res, next, "restart-bridge");
+});
+
+async function stationPower(req: any, res: any, next: any, action: "reboot" | "restart-bridge") {
+  const station = loadStation(req);
+  if (!station) return res.status(404).json({ error: { message: "not found", type: "not_found" } });
+  try {
+    const result = await runStationPower(station.device, action);
+    audit("admin.station.power", { id: station.id, action, ok: result.ok });
+    if (!result.ok) return res.status(502).json({ ok: false, error: { message: "колонка не подтвердила команду", type: "upstream" } });
+    return res.json({ ok: true, action });
+  } catch (e) { return next(e); }
+}
+
+adminRouter.post("/stations/:id/local-control", async (req, res, next) => {
+  const station = loadStation(req);
+  if (!station || !stationDeviceIp(station.device)) return res.status(404).json({ error: "Колонка не найдена" });
+  const { action, value } = req.body ?? {};
+  if (action === "speech.test" && Object.keys(req.body).length === 1) {
+    try {
+      const outcome = await testYandexSpeech(station);
+      audit("admin.station.local_speech_test", { id: station.id, outcome });
+      return outcome === "unconfirmed" ? res.status(202).json({ ok: true, outcome })
+        : res.status(502).json({ ok: false, error: "Колонка не подтвердила доступ для отправки теста" });
+    } catch (e) { return next(e); }
+  }
+  if (action !== "volume.set" || typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 100 || value % 10 || Object.keys(req.body).length !== 2) {
+    return res.status(400).json({ error: "Разрешена только громкость 0–100 с шагом 10" });
+  }
+  try {
+    const result = await executeYandexService(station, "volume.set", { level: value });
+    const ok = result.outcome === "executed" || result.outcome === "no_op";
+    audit("admin.station.local_volume", { id: station.id, outcome: result.outcome });
+    res.status(ok ? 200 : 502).json({ ok, volume: ok ? result.volume : null, ...(ok ? {} : { error: result.text }) });
+  } catch (e) { next(e); }
 });
 
 adminRouter.post("/stations", (req, res) => {
@@ -301,22 +457,147 @@ adminRouter.post("/stations", (req, res) => {
   }
 });
 
+// Допустимые режимы — единый источник ALFRED_MODES (alfred/types.ts),
+// тот же список использует нормализация при старте (db.ts).
+const ALFRED_MODES_SET = new Set<string>(ALFRED_MODES);
+// Мозг станции — единый источник BRAIN_MODES (brain/modes.ts): 'legacy' —
+// прежний раннер, 'openclaw' — Gateway. По умолчанию/откат — legacy.
+const BRAIN_MODES_SET = new Set<string>(BRAIN_MODES);
+
 // Имя/комната колонки — источник чипов {{station_name}} / {{room}} в промпте агента.
+// alfred_mode — opt-in быстрого NLU-пути (off|shadow|dry_run|live). live —
+// ограниченное реальное выполнение (allowlist станций/устройств в env сервиса).
 adminRouter.patch("/stations/:id", (req, res) => {
   const s = loadStation(req);
   if (!s) return res.status(404).json({ error: { message: "not found", type: "not_found" } });
   const name = cleanStationLabel(req.body?.name);
   const room = cleanStationLabel(req.body?.room);
-  if (name === undefined && room === undefined) {
-    return res.status(400).json({ error: { message: "fields: name, room", type: "bad_request" } });
+  const alfredMode = req.body?.alfred_mode === undefined ? undefined : String(req.body.alfred_mode);
+  if (alfredMode !== undefined && !ALFRED_MODES_SET.has(alfredMode)) {
+    return res.status(400).json({ error: { message: `alfred_mode: ${ALFRED_MODES.join("|")}`, type: "bad_request" } });
+  }
+  const brain = req.body?.brain === undefined ? undefined : String(req.body.brain);
+  if (brain !== undefined && !BRAIN_MODES_SET.has(brain)) {
+    return res.status(400).json({ error: { message: `brain: ${BRAIN_MODES.join("|")}`, type: "bad_request" } });
+  }
+  if (name === undefined && room === undefined && alfredMode === undefined && brain === undefined) {
+    return res.status(400).json({ error: { message: "fields: name, room, alfred_mode, brain", type: "bad_request" } });
   }
   const sets: string[] = [];
   const params: Record<string, unknown> = { id: s.id, updated: Date.now() };
   if (name !== undefined) { sets.push("name = @name"); params.name = name; } // "" или null → очищает
   if (room !== undefined) { sets.push("room = @room"); params.room = room; }
+  if (alfredMode !== undefined) { sets.push("alfred_mode = @alfred_mode"); params.alfred_mode = alfredMode; }
+  if (brain !== undefined) { sets.push("brain = @brain"); params.brain = brain; }
   db.prepare(`UPDATE stations SET ${sets.join(", ")}, updated_at = @updated WHERE id = @id`).run(params);
-  audit("admin.station.patch", { id: s.id, fields: [name !== undefined && "name", room !== undefined && "room"].filter(Boolean) });
-  res.json({ station: s.id, device: s.device, name: name ?? s.name, room: room ?? s.room });
+  audit("admin.station.patch", { id: s.id, fields: [name !== undefined && "name", room !== undefined && "room", alfredMode !== undefined && "alfred_mode", brain !== undefined && "brain"].filter(Boolean) });
+  res.json({ station: s.id, device: s.device, name: name ?? s.name, room: room ?? s.room, alfred_mode: alfredMode ?? s.alfred_mode, brain: brain ?? s.brain });
+});
+
+// Настройки станции из панели: весь набор целиком + base_version.
+// Совпала версия — пишем ревизию одной транзакцией. Нет — 409 и ничего
+// не меняется. Команд устройствам сохранение не шлёт. Ответ — фактическая
+// конфигурация, перечитанная после записи.
+function authorOf(req: any): string {
+  const a = String(req.headers["x-panel-actor"] ?? "").replace(/[^\p{L}\p{N} .@_-]/gu, "").trim().slice(0, 80);
+  return a || "panel";
+}
+
+function patchOf(body: any, current: StationConfigSnapshot): ConfigPatch {
+  const b = body?.config ?? body ?? {};
+  const list = (v: unknown, fallback: string[]): string[] =>
+    Array.isArray(v) ? [...new Set(v.map((x) => String(x).trim()).filter(Boolean))] : fallback;
+  return {
+    classifier: typeof b.classifier === "boolean" ? b.classifier : current.classifier,
+    yandexService: typeof b.yandex_service === "boolean" ? b.yandex_service : current.yandexService,
+    alfredMode: (typeof b.alfred_mode === "string" ? b.alfred_mode : current.alfredMode) as AlfredMode,
+    liveEnabled: typeof b.live_enabled === "boolean" ? b.live_enabled : current.liveEnabled,
+    liveDevices: list(b.live_devices, current.liveDevices),
+    mcpServers: list(b.mcp_servers, current.mcpServers),
+    brain: typeof b.brain === "string" ? b.brain : current.brain,
+  };
+}
+
+function publicConfig(s: StationConfigSnapshot) {
+  return {
+    config_version: s.configVersion,
+    classifier: s.classifier,
+    yandex_service: s.yandexService,
+    alfred_mode: s.alfredMode,
+    live_enabled: s.liveEnabled,
+    live_devices: s.liveDevices,
+    mcp_servers: s.mcpServers,
+    brain: s.brain,
+    // «Запрошено» и «фактически»: live запрошен, но гейт выключен или список пуст.
+    applied: {
+      classifier: s.classifier,
+      yandex_service: s.classifier && s.yandexService,
+      live: s.alfredMode === "live" && s.liveEnabled && s.liveDevices.length > 0,
+    },
+    source: stationConfigFromEnv() ? "env" : "sqlite",
+  };
+}
+
+adminRouter.get("/stations/:id/config", (req, res) => {
+  const s = loadStation(req);
+  if (!s) return res.status(404).json({ error: { message: "not found", type: "not_found" } });
+  res.json({ station: s.id, device: s.device, config: publicConfig(getStationConfig(s)), history: configHistory(s.id, 15) });
+});
+
+adminRouter.put("/stations/:id/config", (req, res) => {
+  const s = loadStation(req);
+  if (!s) return res.status(404).json({ error: { message: "not found", type: "not_found" } });
+  const base = Number(req.body?.base_version);
+  if (!Number.isInteger(base)) {
+    return res.status(400).json({ error: { message: "base_version: целое число", type: "bad_request" } });
+  }
+  const current = getStationConfig(s);
+  const known = Array.isArray(req.body?.known_devices) ? req.body.known_devices.map((x: unknown) => String(x)) : undefined;
+  const bridge = typeof req.body?.bridge === "boolean" ? req.body.bridge : undefined;
+  try {
+    const saved = saveStationConfig(s, patchOf(req.body, current), base, authorOf(req), { knownDevices: known, bridge });
+    // Успех только после обратного чтения фактической конфигурации.
+    const fresh = getStationConfig(db.prepare("SELECT * FROM stations WHERE id = ?").get(s.id) as StationRow);
+    if (fresh.configVersion !== saved.configVersion) {
+      return res.status(500).json({ error: { message: "ревизия не подтвердилась чтением", type: "readback_failed" } });
+    }
+    res.json({ station: s.id, config: publicConfig(fresh) });
+  } catch (e) {
+    if (e instanceof ConfigConflict) {
+      return res.status(409).json({ error: { message: "настройки изменились, пока форма была открыта", type: "conflict" }, config: publicConfig(e.current) });
+    }
+    if (e instanceof ConfigInvalid) {
+      return res.status(400).json({ error: { message: e.message, type: "bad_request" } });
+    }
+    throw e;
+  }
+});
+
+// Откат: содержимое ревизии N становится новой ревизией (история не переписывается).
+adminRouter.post("/stations/:id/config/rollback", (req, res) => {
+  const s = loadStation(req);
+  if (!s) return res.status(404).json({ error: { message: "not found", type: "not_found" } });
+  const to = Number(req.body?.version);
+  const base = Number(req.body?.base_version);
+  const rev = configHistory(s.id, 50).find((r) => r.version === to);
+  if (!rev || !Number.isInteger(base)) {
+    return res.status(400).json({ error: { message: "version и base_version обязательны", type: "bad_request" } });
+  }
+  const p = rev.snapshot;
+  try {
+    const saved = saveStationConfig(s, {
+      classifier: p.classifier, yandexService: p.yandexService, alfredMode: p.alfredMode,
+      liveEnabled: p.liveEnabled, liveDevices: p.liveDevices, mcpServers: p.mcpServers, brain: p.brain,
+    }, base, `${authorOf(req)}: откат к ${to}`);
+    const fresh = getStationConfig(db.prepare("SELECT * FROM stations WHERE id = ?").get(s.id) as StationRow);
+    res.json({ station: s.id, rolled_back_to: to, config: publicConfig(fresh.configVersion === saved.configVersion ? fresh : saved) });
+  } catch (e) {
+    if (e instanceof ConfigConflict) {
+      return res.status(409).json({ error: { message: "настройки изменились, пока форма была открыта", type: "conflict" }, config: publicConfig(e.current) });
+    }
+    if (e instanceof ConfigInvalid) return res.status(400).json({ error: { message: e.message, type: "bad_request" } });
+    throw e;
+  }
 });
 
 function loadStation(req: any): StationRow | undefined {

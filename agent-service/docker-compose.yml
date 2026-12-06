@@ -3,26 +3,59 @@ services:
     build: .
     container_name: station-llm-agent
     ports:
-      - "4100:4100"
+      - "127.0.0.1:4100:4110"
+      - "127.0.0.1:4101:4101"
     networks:
       - home
     env_file:
       - path: ./secrets/agent/mcp.env
         required: false
     environment:
+      PORT: "4110"
       LITELLM_BASE_URL: http://litellm:4000/v1
       MCP_STDIO_ALLOW: ${MCP_STDIO_ALLOW:-}
       # Чипы {{time}}/{{date}}: локальное время = московское (как и builtin__datetime).
       TZ: ${AGENT_TZ:-Europe/Moscow}
+      # Alfred fast path (opt-in на станцию, live-режима нет):
+      ALFRED_MODEL_DIR: ${ALFRED_MODEL_DIR:-/models/alfred}
+      ALFRED_MIN_CONFIDENCE: ${ALFRED_MIN_CONFIDENCE:-0.85}
+      ALFRED_STATE_TTL_MS: ${ALFRED_STATE_TTL_MS:-300000}
+      ALFRED_CLARIFY_TTL_MS: ${ALFRED_CLARIFY_TTL_MS:-90000}
+      # Адресный тестовый dry_run маршрут (off по умолчанию; ключ — только через
+      # secrets/agent/mcp.env, сюда не добавлять: environment перекроет env_file).
+      DRYRUN_ROUTE_ENABLED: ${DRYRUN_ROUTE_ENABLED:-0}
+      DRYRUN_ROUTE_STATION: ${DRYRUN_ROUTE_STATION:-}
+      DRYRUN_ROUTE_AGENT: ${DRYRUN_ROUTE_AGENT:-home}
+      DRYRUN_ROUTE_UPSTREAM: ${DRYRUN_ROUTE_UPSTREAM:-}
+      DRYRUN_ROUTE_TIMEOUT_MS: ${DRYRUN_ROUTE_TIMEOUT_MS:-2500}
+      # Marker-only режим (off по умолчанию; ключ — только через
+      # secrets/agent/mcp.env, сюда не добавлять: environment перекроет env_file).
+      MARKER_ENABLED: ${MARKER_ENABLED:-0}
+      MARKER_STATION: ${MARKER_STATION:-}
+      MARKER_AGENT: ${MARKER_AGENT:-home}
+      MARKER_PHRASE: ${MARKER_PHRASE:-}
+      MARKER_UPSTREAM: ${MARKER_UPSTREAM:-}
+      MARKER_TIMEOUT_MS: ${MARKER_TIMEOUT_MS:-2500}
+      # ЭТАП 1 lanes-mcp: классификатор + сервис-канал (off по умолчанию).
+      LANES_CLASSIFIER_STATIONS: ${LANES_CLASSIFIER_STATIONS:-}
+      LANES_MIN_CONFIDENCE: ${LANES_MIN_CONFIDENCE:-0.85}
+      LANES_MIN_MARGIN: ${LANES_MIN_MARGIN:-0.15}
+      LANES_CLARIFY_TTL_MS: ${LANES_CLARIFY_TTL_MS:-90000}
+      YANDEX_SERVICE_STATIONS: ${YANDEX_SERVICE_STATIONS:-}
+      YANDEX_SERVICE_TIMEOUT_MS: ${YANDEX_SERVICE_TIMEOUT_MS:-4000}
+      # prod (.207 colima): контейнеры не маршрутизируют в LAN — через хост-мост.
+      GLAGOL_ENDPOINTS: ${GLAGOL_ENDPOINTS:-}
     volumes:
       - ./secrets/agent:/app/secrets/agent
+      # Модель alfred-1 из read-only источника home-nlu-spec (не копируется):
+      - ${ALFRED_MODEL_HOST_DIR:-../home-nlu-spec/inference/models}:/models/alfred:ro
     restart: unless-stopped
     healthcheck:
       test:
         - CMD
         - node
         - -e
-        - "fetch('http://localhost:4100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        - "fetch('http://127.0.0.1:4110/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
       interval: 30s
       timeout: 5s
       retries: 3

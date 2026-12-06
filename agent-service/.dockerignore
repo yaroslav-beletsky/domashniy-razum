@@ -1,6 +1,8 @@
 node_modules
 dist
 secrets
-scripts-remote
-*.log
-.DS_Store
+tests
+docs
+*.md
+.git
+deploy

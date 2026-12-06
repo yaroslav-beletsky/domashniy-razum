@@ -13,7 +13,10 @@ export interface CachedTool {
   tool: string; // bare tool name on server
   description: string;
   schema: unknown;
+  readOnly?: boolean;
 }
+
+export const isRetiredHomeTool = (name: string): boolean => /(?:^|__)(?:builtin__)?(?:smart_home|home|yandex_iot|zigbee)$/.test(name);
 
 interface Conn {
   client: Client;
@@ -141,6 +144,7 @@ export async function refreshServer(id: number): Promise<CachedTool[]> {
       tool: t.name,
       description: t.description ?? "",
       schema: t.inputSchema ?? { type: "object" },
+      readOnly: t.annotations?.readOnlyHint === true,
     }));
     updStatus.run("ok", JSON.stringify(tools), Date.now(), id);
     audit("mcp.refresh", { server: server.name, tools: tools.length, ms: Date.now() - t0 });
@@ -163,9 +167,14 @@ export function cachedTools(server: McpServerRow): CachedTool[] {
 }
 
 export interface ToolCallOutcome {
+  /** Command sent, but confirmation is still being awaited in the background. */
+  pending?: boolean;
+  /** Dry_run fail-closed: вызов не исполнялся (мутация заблокирована в runner). */
+  blocked?: boolean;
   ok: boolean;
   ms: number;
   text: string;
+  clarification?: import('./cloud-target.js').PendingClarification;
 }
 
 export async function callTool(
@@ -175,9 +184,13 @@ export async function callTool(
   timeoutMs: number
 ): Promise<ToolCallOutcome> {
   const t0 = Date.now();
+  if (isRetiredHomeTool(tool)) return { ok: false, ms: 0, text: "tool unavailable" };
   const server = getServer(serverId);
   if (!server) return { ok: false, ms: 0, text: "server not found" };
   if (!server.enabled) return { ok: false, ms: 0, text: `server ${server.name} disabled` };
+  if (!cachedTools(server).some(t => t.tool === tool && t.readOnly === true && !isRetiredHomeTool(t.name))) {
+    return { ok: false, ms: 0, text: "tool unavailable" };
+  }
   try {
     const conn = await ensureConn(server);
     const res = await conn.client.callTool({ name: tool, arguments: args as Record<string, unknown> }, undefined, {

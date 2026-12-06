@@ -1,4 +1,6 @@
 import { config } from "../config.js";
+import { startModelCall } from '../voice/realtime.js';
+import { redactSecrets } from '../notify/max.js';
 
 export interface ChatMessage {
   role: string;
@@ -17,38 +19,46 @@ export interface LlmCallOpts {
   tool_choice?: string;
   stream?: boolean;
   signal?: AbortSignal;
+  /** Усилие размышлений для thinking-моделей (low/medium/…); не все модели поддерживают. */
+  reasoning_effort?: string;
+  noRoutingFallback?: boolean;
 }
 
 export class LlmError extends Error {
   constructor(
     public status: number,
-    public body: string,
-    public model: string
+    model: string,
+    reason?: "empty stream",
   ) {
-    super(`LLM ${status} for ${model}: ${body.slice(0, 300)}`);
+    // Providers can echo arbitrary credentials. Never retain their error body.
+    super(`LLM ${status} for ${redactSecrets(model)}${reason ? `: ${reason}` : ""}`);
     this.name = "LlmError";
   }
 }
 
-async function rawCall(opts: LlmCallOpts): Promise<Response> {
+async function rawCall(opts: LlmCallOpts, onRequest: () => void): Promise<Response> {
   const ctrl = opts.signal ? undefined : new AbortController();
   const timer =
     ctrl && setTimeout(() => ctrl.abort(), 55_000);
   try {
+    const body = JSON.stringify({
+      model: opts.model,
+      messages: opts.messages,
+      temperature: opts.temperature ?? 0,
+      max_tokens: opts.max_tokens,
+      ...(opts.tools?.length ? { tools: opts.tools, tool_choice: opts.tool_choice ?? "auto" } : {}),
+      ...(opts.reasoning_effort ? { reasoning_effort: opts.reasoning_effort } : {}),
+      ...(opts.noRoutingFallback ? { disable_fallbacks: true, num_retries: 0 } : {}),
+      stream: !!opts.stream,
+    });
+    onRequest();
     return await fetch(`${config.litellmBaseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${config.litellmApiKey}`,
       },
-      body: JSON.stringify({
-        model: opts.model,
-        messages: opts.messages,
-        temperature: opts.temperature ?? 0,
-        max_tokens: opts.max_tokens,
-        ...(opts.tools?.length ? { tools: opts.tools, tool_choice: opts.tool_choice ?? "auto" } : {}),
-        stream: !!opts.stream,
-      }),
+      body,
       signal: opts.signal ?? ctrl?.signal,
     });
   } finally {
@@ -70,20 +80,46 @@ export interface ChatResult {
   toolCalls: { id: string; name: string; arguments: string }[];
   usage: any;
   model: string;
+  /** Scene calls require the raw tool envelope, not synthesized legacy IDs/args. */
+  invalidToolEnvelope?: boolean;
 }
 
 export async function chat(opts: LlmCallOpts): Promise<ChatResult> {
-  const r = await rawCall({ ...opts, stream: false });
+  return observedChat({ ...opts, stream: false }, (r) => readChat(r, opts.model));
+}
+
+async function observedChat(opts: LlmCallOpts, consume: (response: Response) => Promise<ChatResult>): Promise<ChatResult> {
+  let done: ((ok: boolean) => void) | undefined;
+  try {
+    const result = await consume(await rawCall(opts, () => { done = startModelCall('litellm'); }));
+    done?.(true);
+    return result;
+  } catch (error) {
+    done?.(false);
+    throw error;
+  }
+}
+
+async function readChat(r: Response, model: string): Promise<ChatResult> {
+  if (!r.ok) await rejectUpstream(r, model);
   const text = await r.text();
-  if (!r.ok) throw new LlmError(r.status, text, opts.model);
   const data = JSON.parse(text);
   const msg = data?.choices?.[0]?.message ?? {};
-  const toolCalls = (msg.tool_calls ?? []).map((t: any) => ({
-    id: t.id ?? `call_${Math.random().toString(36).slice(2, 10)}`,
-    name: t.function?.name ?? "",
-    arguments: typeof t.function?.arguments === "string" ? t.function.arguments : JSON.stringify(t.function?.arguments ?? {}),
+  const rawTools: any[] = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  const toolCalls = rawTools.map((t: any) => ({
+    id: t?.id ?? `call_${Math.random().toString(36).slice(2, 10)}`,
+    name: t?.function?.name ?? "",
+    arguments: typeof t?.function?.arguments === "string" ? t.function.arguments : JSON.stringify(t?.function?.arguments ?? {}),
   }));
-  return { content: extractContent(data), toolCalls, usage: data?.usage ?? null, model: data?.model ?? opts.model };
+  const invalidToolEnvelope = rawTools.some(t => t?.type !== "function" || typeof t?.id !== "string" || !t.id ||
+    typeof t.function?.name !== "string" || typeof t.function?.arguments !== "string") || data?.choices?.length !== 1 ||
+    (rawTools.length > 0 && data?.choices?.[0]?.finish_reason !== "tool_calls");
+  return { content: extractContent(data), toolCalls, usage: data?.usage ?? null, model: data?.model ?? model, invalidToolEnvelope };
+}
+
+async function rejectUpstream(r: Response, model: string): Promise<never> {
+  await r.body?.cancel().catch(() => {});
+  throw new LlmError(r.status, model);
 }
 
 /**
@@ -93,9 +129,12 @@ export async function chatStream(
   opts: LlmCallOpts,
   onDelta: (delta: string) => void
 ): Promise<ChatResult> {
-  const r = await rawCall({ ...opts, stream: true });
-  if (!r.ok) throw new LlmError(r.status, await r.text(), opts.model);
-  if (!r.body) throw new LlmError(500, "empty stream", opts.model);
+  return observedChat({ ...opts, stream: true }, (r) => readStream(r, opts, onDelta));
+}
+
+async function readStream(r: Response, opts: LlmCallOpts, onDelta: (delta: string) => void): Promise<ChatResult> {
+  if (!r.ok) await rejectUpstream(r, opts.model);
+  if (!r.body) throw new LlmError(500, opts.model, "empty stream");
 
   let content = "";
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
