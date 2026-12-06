@@ -1,0 +1,70 @@
+# Локальный тест Alfred на Mac mini. Не прод agent-service.
+# Слушает только 127.0.0.1, своя сеть, пустая БД в именованном volume.
+# Модель alfred-1 — read-only bind. IoT/HA/панель/MAX не заданы.
+name: alfred-local-test
+
+services:
+  alfred:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        NODE_IMAGE: node:24.19-bookworm-slim
+    image: alfred-local-test:current
+    container_name: alfred-local-test
+    ports:
+      - "127.0.0.1:4191:4110"
+    networks:
+      - alfred_test
+    environment:
+      HOST: 0.0.0.0
+      PORT: "4110"
+      TZ: Europe/Moscow
+      LITELLM_BASE_URL: http://127.0.0.1:9/v1
+      LITELLM_API_KEY: local-test-not-a-secret
+      AGENT_ADMIN_TOKEN: local-test-admin
+      AGENT_HA_ADMIN_TOKEN: local-test-ha
+      AGENT_PANEL_ADMIN_TOKEN: local-test-panel
+      AGENT_DB_PATH: /data/agent.db
+      AGENT_SECRETS_FILE: /data/mcp.env
+      KEY_PEPPER_FILE: /data/.pepper
+      ALFRED_MODEL_DIR: /models/alfred
+      ALFRED_FIXTURE_FILE: /fixtures/catalog.json
+      ALFRED_MIN_CONFIDENCE: "0.85"
+      ALFRED_STATE_TTL_MS: "300000"
+      ALFRED_CLARIFY_TTL_MS: "90000"
+      MCP_STDIO_ALLOW: ""
+      MCP_HEALTH_INTERVAL_MS: "86400000"
+      STATION_MONITOR: "0"
+      ALERTS_ENABLED: "0"
+      HA_URL: ""
+      HA_TOKEN: ""
+      QUASAR_IOT_TOKEN: ""
+      GLAGOL_PROBE: ""
+      MAX_BOT_TOKEN: ""
+      MAX_CHAT_ID: ""
+      MAX_USER_ID: ""
+    volumes:
+      - alfred_test_data:/data
+      - ./fixtures:/fixtures:ro
+      - /Users/yaroslav/Documents/docker/alfred-local-test/models:/models/alfred:ro
+    restart: "no"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:4110/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  alfred_test:
+    name: alfred-local-test
+    internal: false
+
+volumes:
+  alfred_test_data:
+    name: alfred-local-test-data

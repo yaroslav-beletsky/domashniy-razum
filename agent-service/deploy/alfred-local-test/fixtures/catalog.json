@@ -1,0 +1,31 @@
+{
+  "catalog": {
+    "rooms": ["Кабинет", "Детская", "Гостиная"],
+    "devices": [
+      {
+        "id": "fixture-light-office",
+        "name": "Свет",
+        "aliases": ["свет", "лампочка"],
+        "room": "Кабинет",
+        "canPower": true
+      },
+      {
+        "id": "fixture-light-kids",
+        "name": "Свет",
+        "aliases": ["свет", "лампочка"],
+        "room": "Детская",
+        "canPower": true
+      },
+      {
+        "id": "fixture-light-living",
+        "name": "Свет",
+        "aliases": ["свет"],
+        "room": "Гостиная",
+        "canPower": true
+      }
+    ]
+  },
+  "state": {
+    "fixture-light-living": { "on": true }
+  }
+}

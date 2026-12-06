@@ -1,0 +1,19 @@
+# Final production overlay, after the base and the current client definitions.
+services:
+  agent:
+    image: station-llm-agent:facade-private-20261206
+    ports: !override
+      # Colima cannot bind the macOS LAN IP. 4100 reaches all host interfaces, including Tailscale.
+      - "0.0.0.0:4100:4110"
+      - "127.0.0.1:4101:4101"
+    environment:
+      PORT: "4110"
+      STATION_DESCRIBE_SCENE_ENABLED: "0"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4110/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  panel:
+    environment:
+      AGENT_SERVICE_URL: http://station-llm-agent-prod:4101
+  ha-bridge:
+    environment:
+      AGENT_BASE_URL: http://agent:4101
