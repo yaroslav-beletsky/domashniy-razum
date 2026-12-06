@@ -15,7 +15,7 @@ const light = 'light.desk';
 const room = 'Кабинет';
 const sensorQuery = 'Какое давление в кабинете?';
 const rows = (state = '1015') => [{ entity_id: entity, state, attributes: { device_class: 'pressure', unit_of_measurement: 'hPa' } }];
-function fixture(t, ttlMs = 5_000) {
+function fixture(t, ttlMs = 5_000, heartbeat = false) {
   const sockets = [];
   let auto = true;
   let deviceName = 'Датчик климата';
@@ -49,9 +49,20 @@ function fixture(t, ttlMs = 5_000) {
       });
     }
   }
-  const socket = () => { const ws = new Socket(); sockets.push(ws); if (auto) queueMicrotask(() => ws.message({ type: 'auth_required' })); return ws; };
+  const socket = () => {
+    const ws = new Socket();
+    if (heartbeat) ws.heartbeat = {
+      ping: nonce => ws.emit('ping', nonce),
+      onPong: fn => ws.on('pong', fn),
+      terminate: () => { ws.emit('terminated'); ws.close(); },
+    };
+    sockets.push(ws);
+    if (auto) queueMicrotask(() => ws.message({ type: 'auth_required' }));
+    return ws;
+  };
   const sync = new HaCatalogSync({ socket, token: () => 'fixture-token', budgetMs: 200, ttlMs,
-    debounceMs: 5, reconnectMs: 20, now: () => clock, random: () => 0 });
+    debounceMs: 5, reconnectMs: heartbeat ? 10_000 : 20, now: () => clock, random: () => 0,
+    pingMs: 25, pongMs: 75 });
   t.after(() => sync.close());
   const dir = mkdtempSync(join(tmpdir(), 'catalog-sync-'));
   const tokenFile = join(dir, 'token');
@@ -71,6 +82,47 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const lists = ws => ws.sent.filter(m => HA_READ_COMMANDS.includes(m.type));
 function authenticate(ws) { ws.message({ type: 'auth_required' }); ws.message({ type: 'auth_ok' }); return ws.sent.slice(1, 4); }
 function answerBatch(ws, batch, catalog) { for (const [i, m] of batch.entries()) ws.answer(m, catalog[i]); }
+
+test('heartbeat accepts only the matching pong; missing pong revokes the lease and terminates', async t => {
+  const f = fixture(t, 5_000, true);
+  const pinned = await lease(f), ws = f.sockets[0];
+  let probes = 0;
+  ws.on('ping', nonce => {
+    if (++probes === 1) ws.emit('pong', nonce);
+    else ws.emit('pong', Buffer.alloc(8));
+  });
+  await new Promise((resolve, reject) => {
+    const limit = setTimeout(() => reject(new Error('heartbeat did not terminate')), 1000);
+    ws.once('terminated', () => { clearTimeout(limit); resolve(); });
+  });
+  assert.equal(probes, 2);
+  assert.equal(pinned.current(), false);
+  await assert.rejects(lease(f), /ha_disconnected/);
+  ws.emit('pong', Buffer.alloc(8));
+  await sleep(50);
+  assert.equal(probes, 2);
+  assert.equal(f.sockets.length, 1);
+});
+
+test('heartbeat never extends the catalog TTL; close stops a pending heartbeat', async t => {
+  const f = fixture(t, 5_000, true);
+  const pinned = await lease(f), ws = f.sockets[0];
+  let probes = 0, terminated = false;
+  ws.on('terminated', () => { terminated = true; });
+  ws.on('ping', nonce => { if (++probes === 1) ws.emit('pong', nonce); });
+  await new Promise((resolve, reject) => {
+    const limit = setTimeout(() => reject(new Error('second ping missing')), 1000);
+    const check = () => { if (probes === 2) { clearTimeout(limit); ws.off('ping', check); resolve(); } };
+    ws.on('ping', check);
+  });
+  f.clock(5_000);
+  assert.equal(pinned.current(), false);
+  f.sync.close();
+  await sleep(100);
+  assert.equal(probes, 2);
+  assert.equal(terminated, false);
+  assert.equal(ws.closes, 1);
+});
 
 test('all three subscriptions precede a complete snapshot; hot reads keep one WS and get fresh REST', async t => {
   const f = fixture(t); f.manual();

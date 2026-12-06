@@ -6,11 +6,19 @@ export const HA_REGISTRY_EVENTS = ['area_registry_updated', 'device_registry_upd
 export type CatalogLease = { catalog: HaCatalog; current: () => boolean };
 type Code = 'ha_catalog_syncing' | 'ha_catalog_changed' | 'ha_catalog_expired' | 'ha_disconnected' | 'ha_timeout' | 'ha_connect_failed' | 'ha_token_missing' | 'ha_unauthorized' | 'ha_request_failed' | 'ha_invalid_response';
 type Timer = ReturnType<typeof setTimeout>;
+export type CatalogSocket = HomeSocket & { heartbeat?: {
+  ping(nonce: Buffer): void;
+  onPong(listener: (nonce: Buffer) => void): void;
+  terminate(): void;
+} };
 interface Session {
-  ws: HomeSocket;
+  ws: CatalogSocket;
   phase: 'auth_required' | 'auth_ok' | 'subscribing' | 'ready';
   subscriptions: Set<number>;
   seq: number;
+  pingTimer?: Timer;
+  pongTimer?: Timer;
+  probe?: { nonce: Buffer; deadline: number };
   batch?: { generation: number; first: number; deadline: number; rows: unknown[][] };
 }
 
@@ -49,8 +57,9 @@ export class HaCatalogSync {
   private failures = 0;
   private readonly waiters = new Set<() => void>();
   constructor(private readonly options: {
-    socket: () => HomeSocket; token: () => string; budgetMs: number;
+    socket: () => CatalogSocket; token: () => string; budgetMs: number;
     ttlMs?: number; debounceMs?: number; reconnectMs?: number; now?: () => number; random?: () => number;
+    pingMs?: number; pongMs?: number;
   }) {}
 
   private now() { return this.options.now?.() ?? performance.now(); }
@@ -90,7 +99,7 @@ export class HaCatalogSync {
   }
 
   private connect() {
-    let token: string, ws: HomeSocket;
+    let token: string, ws: CatalogSocket;
     try { token = this.options.token(); if (!token) throw new Error(); }
     catch { this.drop('ha_token_missing'); return; }
     try { ws = this.options.socket(); }
@@ -100,6 +109,14 @@ export class HaCatalogSync {
     this.deadline = this.timer(() => this.drop('ha_timeout'), this.options.budgetMs);
     ws.addEventListener('error', () => { if (this.session === s) this.drop('ha_disconnected'); });
     ws.addEventListener('close', () => { if (this.session === s) this.drop('ha_disconnected'); });
+    ws.heartbeat?.onPong(nonce => {
+      if (this.session !== s || !s.probe) return;
+      if (this.now() >= s.probe.deadline) { this.drop('ha_disconnected'); return; }
+      if (!s.probe.nonce.equals(nonce)) return;
+      s.probe = undefined;
+      clearTimeout(s.pongTimer);
+      this.schedulePing(s);
+    });
     ws.addEventListener('message', e => {
       if (this.session !== s) return;
       let m: any;
@@ -111,6 +128,7 @@ export class HaCatalogSync {
       if (m.type === 'auth_invalid') { this.drop('ha_unauthorized'); return; }
       if (m.type === 'auth_ok' && s.phase === 'auth_ok') {
         s.phase = 'subscribing';
+        this.schedulePing(s);
         HA_REGISTRY_EVENTS.forEach((event_type, i) => this.send(s, { id: i + 1, type: 'subscribe_events', event_type }));
         return;
       }
@@ -147,7 +165,8 @@ export class HaCatalogSync {
       if (!catalog) { this.drop('ha_invalid_response'); return; }
       const ttl = this.options.ttlMs ?? 30_000;
       const expires = this.now() + ttl;
-      const lease: CatalogLease = Object.freeze({ catalog, current: () => this.session === s && this.snapshot === lease && this.now() < expires });
+      const lease: CatalogLease = Object.freeze({ catalog, current: () => this.session === s && this.snapshot === lease && this.now() < expires
+        && (!s.probe || this.now() < s.probe.deadline) });
       this.snapshot = lease;
       this.failures = 0;
       this.notify();
@@ -158,6 +177,21 @@ export class HaCatalogSync {
         this.refresh(s);
       }, ttl);
     });
+  }
+
+  private schedulePing(s: Session) {
+    const heartbeat = s.ws.heartbeat;
+    if (!heartbeat) return;
+    // Keep a margin below the local relay's 8 s upstream idle timeout.
+    s.pingTimer = this.timer(() => {
+      if (this.session !== s) return;
+      const nonce = Buffer.alloc(8);
+      nonce.writeBigUInt64BE(BigInt(++s.seq));
+      const wait = this.options.pongMs ?? 2_000;
+      s.probe = { nonce, deadline: this.now() + wait };
+      s.pongTimer = this.timer(() => { if (this.session === s) this.drop('ha_disconnected'); }, wait);
+      try { heartbeat.ping(nonce); } catch { this.drop('ha_disconnected'); }
+    }, this.options.pingMs ?? 3_000);
   }
 
   private send(s: Session, body: object) {
@@ -186,7 +220,12 @@ export class HaCatalogSync {
     clearTimeout(this.wake);
     this.wake = undefined;
     this.invalidate(code);
-    try { s?.ws.close(); } catch { /* already closed */ }
+    clearTimeout(s?.pingTimer);
+    clearTimeout(s?.pongTimer);
+    try {
+      if (!this.closed && s?.ws.heartbeat) s.ws.heartbeat.terminate();
+      else s?.ws.close();
+    } catch { /* already closed */ }
     this.notify();
     if (this.closed) return;
     const max = Math.min(30_000, (this.options.reconnectMs ?? 500) * 2 ** Math.min(this.failures++, 10));

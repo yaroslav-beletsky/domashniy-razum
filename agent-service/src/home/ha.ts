@@ -1,10 +1,11 @@
 import fs from 'node:fs';
+import WebSocketClient from 'ws';
 import { config } from '../config.js';
 import { audit, db } from '../db.js';
 import { guardHome, safetyDenied } from './guard.js';
 import { HomeOperations } from './ops.js';
 import type { HomeProvider, HomeResult, HomeState } from './types.js';
-import { HA_READ_COMMANDS, HaCatalogSync, verifiedCatalog } from './catalog-sync.js';
+import { HA_READ_COMMANDS, HaCatalogSync, verifiedCatalog, type CatalogSocket } from './catalog-sync.js';
 export { HA_READ_COMMANDS } from './catalog-sync.js';
 
 export interface HomeSocket {
@@ -14,7 +15,7 @@ export interface HomeSocket {
 }
 export interface HaOptions {
   url: string; tokenFile: string; budgetMs: number;
-  socket?: (url: string) => HomeSocket;
+  socket?: (url: string) => CatalogSocket;
   fetch?: typeof fetch;
   log?: (entry: object) => void;
   reconnectMs?: number;
@@ -48,7 +49,16 @@ export class HaHomeProvider implements HomeProvider {
   private uncertain = new Map<string, { service: string; until: number }>();
   constructor(private readonly options: HaOptions) {
     this.operations = new HomeOperations({ dir: options.opsDir, log: options.log });
-    this.catalogSync = new HaCatalogSync({ socket: () => (options.socket ?? (url => new WebSocket(url)))(this.endpoint('/api/websocket').replace(/^http/, 'ws')),
+    this.catalogSync = new HaCatalogSync({ socket: () => {
+      const url = this.endpoint('/api/websocket').replace(/^http/, 'ws');
+      if (options.socket) return options.socket(url);
+      const ws = new WebSocketClient(url);
+      return Object.assign(ws, { heartbeat: {
+        ping: (nonce: Buffer) => ws.ping(nonce),
+        onPong: (listener: (nonce: Buffer) => void) => { ws.on('pong', listener); },
+        terminate: () => ws.terminate(),
+      } });
+    },
       token: () => this.token(), budgetMs: options.budgetMs, reconnectMs: options.reconnectMs });
   }
   startCatalog() { this.catalogSync.start(); }
