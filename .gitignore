@@ -1,3 +1,18 @@
+# added on top of the HEAD rules
+# env files with real values (runtime.env, service.env, mcp.env, …): never commit values;
+# *.example files stay committable thanks to !**/.env.example below
+.env*
+*.env
+# rollback copies of configs (may contain runtime.env and tokens)
+/rollback/
+/.rollback/
+
+# kept from the uncommitted working-tree version of this file (not covered by HEAD)
+custom_components/.venv/
+**/__pycache__/
+*.pyc
+/.tmp-hubcap/
+
 # dependencies
 node_modules/
 .pnp
@@ -22,6 +37,8 @@ coverage/
 .env.*
 !**/.env.example
 secrets/
+# app routes literally named "secrets" — source, not runtime secrets
+!panel/app/api/mcp/\[id\]/secrets/
 *.pem
 *.key
 
