@@ -22,6 +22,9 @@ for image in "$gw" "$agent"; do
 done
 cpus_gw=${LAB_CPUS_GW:-3}
 cpus_agent=${LAB_CPUS_AGENT:-2}
+# Gateway 2026.11 на старте пикует выше 2g (прод даёт 3g) — иначе OOM 137.
+mem_gw=${LAB_MEM_GW:-3g}
+mem_agent=${LAB_MEM_AGENT:-700m}
 p=station-scene-direct-$$
 # Каталог стенда — внутри $HOME: colima/OrbStack пробрасывают в VM только
 # /Users, а $TMPDIR (/var/folders) в контейнер не доезжает.
@@ -82,17 +85,17 @@ d run --rm --network none --entrypoint sh -v "$p-state:/g" -v "$p-outbox:/o" "$a
   mkdir -p /g/workspace-brain /g/media/dahua-outbox /g/media/outbound
   printf "Synthetic fixture only.\n" > /g/workspace-brain/AGENTS.md
   chown -R 1000:1000 /g /o'
-d run -d --name "$p-gateway" --network "$p" --network-alias scene-gateway --memory 2g --cpus "$cpus_gw" \
+d run -d --name "$p-gateway" --network "$p" --network-alias scene-gateway --memory "$mem_gw" --cpus "$cpus_gw" \
   --entrypoint node -e OPENCLAW_STATE_DIR=/home/node/.openclaw -e OPENCLAW_CONFIG_PATH=/lab/gateway.json \
   -e STATION_SCENE_RECEIPT_KEY="$receipt" -e STATION_SCENE_FACADE_COMPLETIONS_URL=http://scene-agent:4100/internal/openclaw/v1/chat/completions \
-  -v "$lab:/lab:ro" -v "$p-state:/home/node/.openclaw" -v "$p-outbox:/home/node/.openclaw/media/dahua-outbox:ro" \
+  -v "$lab:/lab" -v "$p-state:/home/node/.openclaw" -v "$p-outbox:/home/node/.openclaw/media/dahua-outbox:ro" \
   "$gw" /app/openclaw.mjs gateway run --port 18789 >/dev/null
 for i in $(seq 1 36); do
   if d exec "$p-gateway" node -e 'fetch("http://127.0.0.1:18789/readyz",{signal:AbortSignal.timeout(700)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))' >/dev/null 2>&1; then break; fi
   if [ "$i" = 36 ]; then d logs "$p-gateway" 2>&1 | tail -15; exit 1; fi
   sleep 1
 done
-d run -d --name "$p-agent" --network "$p" --network-alias scene-agent --memory 700m --cpus "$cpus_agent" \
+d run -d --name "$p-agent" --network "$p" --network-alias scene-agent --memory "$mem_agent" --cpus "$cpus_agent" \
   -e AGENT_SECRETS_DIR=/state -e AGENT_DB_PATH=/state/agent.db -e KEY_PEPPER=fixture-only \
   -e ALERTS_ENABLED=0 -e MCP_ENABLED=0 -e STATION_DESCRIBE_SCENE_ENABLED=1 -e STATION_MONITOR=0 \
   -e OPENCLAW_SHARED_AGENT=brain -e OPENCLAW_SHARED_STATIONS=fixture,fixture2 -e OPENCLAW_GATEWAY_TOKEN="$token" \

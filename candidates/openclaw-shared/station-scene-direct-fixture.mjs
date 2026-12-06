@@ -63,14 +63,20 @@ const stub = createServer(async (req, res) => {
   const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
   res.setHeader('content-type', 'application/json');
   if (req.url === '/model/info') {
-    res.end(JSON.stringify({ data: state.failSupports ? [] : [{ id: alias }] }));
+    // Форма настоящего LiteLLM: visionClient проверяет model_name и
+    // model_info.{supports_vision,mode}, а не id.
+    res.end(JSON.stringify({ data: state.failSupports ? [] : [{ model_name: alias, model_info: { supports_vision: true, mode: 'chat' } }] }));
     return;
   }
   if (req.url === '/chat/completions' || req.url === '/v1/chat/completions') {
     const messages = body.messages ?? [];
-    const last = messages.findLast((m) => m.role === 'user');
-    const parts = Array.isArray(last?.content) ? last.content : null;
-    if (parts?.some((p) => p.type === 'image_url')) {
+    // Vision-вызовы describe идут мимо Gateway (без runtime-context): маркер —
+    // image_url в user-сообщении. Мозг идёт через Gateway, который добавляет
+    // последним user-сообщением служебный блок «OpenClaw runtime context:» —
+    // реплика пользователя всегда перед ним.
+    const visionMsg = messages.findLast((m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url'));
+    if (visionMsg) {
+      const parts = visionMsg.content;
       state.questions.push(parts.find((p) => p.type === 'text')?.text ?? null);
       if (state.failDescribe) { res.statusCode = 500; res.end('{}'); return; }
       const content = state.useless ? 'Ничего не видно, слишком темно.' : `Синтетическое описание кадра ${state.shots}.`;
@@ -78,7 +84,10 @@ const stub = createServer(async (req, res) => {
         message: { role: 'assistant', content } }] }));
       return;
     }
-    const user = String(last?.content ?? '');
+    const last = messages.findLast((m) => m.role === 'user' && typeof m.content === 'string' && !m.content.startsWith('OpenClaw runtime context:'));
+    // Gateway оборачивает реплику: «[дата] текст\n\nRuntime: agent=...» —
+    // снимаем обёртку, эхо отвечает на чистый текст пользователя.
+    const user = String(last?.content ?? '').replace(/^\[[^\]]*\]\s*/, '').replace(/\n\nRuntime: [\s\S]*$/, '');
     const content = state.poison === 'refuse' ? 'Камера сейчас недоступна, попробуйте позже.'
       : state.poison === 'tree' ? 'В кабинете стоит ёлка, комната пуста.'
       : `Эхо: ${user}`;

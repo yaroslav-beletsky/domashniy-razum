@@ -36,13 +36,13 @@ import { chat, LlmError, type ChatMessage, type ChatResult } from "../llm/litell
 import { POLICY_PROMPT } from "../persona/safety.js";
 import { redactSecrets } from "../notify/max.js";
 import { SCENE_TOOL, SCENE_TOOL_NAME } from "../vision/cameras.js";
-import { runScene } from "../vision/runtime.js";
-import { SCENE_UNAVAILABLE } from "../vision/scene.js";
-import { sceneLease, stripSceneGrants } from "../vision/voice-lease.js";
+import { runScene, runSceneDirect } from "../vision/runtime.js";
+import { ASK_ROOM, SCENE_UNAVAILABLE, type SceneResult } from "../vision/scene.js";
+import { noteSceneClarify, recordLastScene, sceneLease, stripSceneGrants } from "../vision/voice-lease.js";
 import { voiceReceipt, VOICE_RECEIPT_HEADER } from "../vision/voice-receipt.js";
 
 export const FACADE_ALIAS_PREFIX = "station/";
-export const facadeRouter = createFacadeRouter(runScene);
+export const facadeRouter = createFacadeRouter(runScene, runSceneDirect);
 
 function authFail(req: Request, res: Response): boolean {
   if (!config.openClawFacadeToken) {
@@ -133,7 +133,7 @@ export function filterMcpTools(tools: unknown[], allowed: string[] | null = null
 
 const SHARED_BRAIN_ALIAS = "station/home";
 
-export function createFacadeRouter(sceneRunner: typeof runScene) {
+export function createFacadeRouter(sceneRunner: typeof runScene, directRunner: typeof runSceneDirect = null) {
 const router = Router();
 router.post("/v1/chat/completions", async (req: Request, res: Response) => {
   const t0 = Date.now();
@@ -175,10 +175,15 @@ router.post("/v1/chat/completions", async (req: Request, res: Response) => {
   const sharedBrain = config.openClawSharedAgent === "brain" && model === SHARED_BRAIN_ALIAS;
   const nameOf = (t: any): string => String(t?.function?.name ?? "");
   const offered: unknown[] = Array.isArray(body.tools) ? body.tools.filter((t: unknown) => nameOf(t) !== SCENE_TOOL_NAME) : [];
-  const lease = config.stationSceneEnabled && sharedBrain && sceneRunner && config.openClawTools && offered.length &&
-    (body.tool_choice == null || body.tool_choice === "auto") ? sceneLease(messages) : null;
+  // Допуск проверяется до tools-гейта и расходуется при первом обращении:
+  // прямой путь сцены не зависит от того, прислал ли Gateway инструменты.
+  const lease = config.stationSceneEnabled && sharedBrain ? sceneLease(messages) : null;
+  // Инструмент сцены предлагается только ходу без распознанного намерения
+  // (запасной путь); ход с привязкой scene до текстовой модели не доходит.
+  const sceneToolOffered = !!(lease && !lease.scene && sceneRunner && config.openClawTools && offered.length &&
+    (body.tool_choice == null || body.tool_choice === "auto"));
   let tools = offered;
-  if (lease) tools = [...tools, SCENE_TOOL];
+  if (sceneToolOffered) tools = [...tools, SCENE_TOOL];
   if (!sharedBrain) {
     const lane = parseStationLane(messages);
     if (lane !== "general") {
@@ -276,26 +281,57 @@ router.post("/v1/chat/completions", async (req: Request, res: Response) => {
     let usedModel = agent.model;
     let fallbackUsed = false;
     let result: ChatResult;
-    try {
-      result = await callModel(agent.model);
-    } catch (e) {
-      if (!lease && e instanceof LlmError && agent.fallback_model && !signal.aborted) {
-        fallbackUsed = true;
-        usedModel = agent.fallback_model;
-        result = await callModel(agent.fallback_model);
+    if (lease?.scene) {
+      // Прямой путь: намерение распознано на входе в голосовой ход, текстовая
+      // модель не вызывается вовсе — отравленная история не может подменить
+      // свежий кадр. Голос слышит только фразу/описание из scene.
+      meta.scene = "direct";
+      const binding = lease.scene.selector
+        ? { question: lease.scene.question, selector: lease.scene.selector }
+        : { question: lease.scene.question };
+      let sceneResult: SceneResult;
+      try {
+        sceneResult = directRunner ? await directRunner(binding, deadline, signal) : SCENE_UNAVAILABLE;
+      } catch {
+        sceneResult = SCENE_UNAVAILABLE;
+      }
+      if (typeof sceneResult === "string") {
+        // «В какой комнате посмотреть?» запоминает вопрос: ответ комнатой
+        // следующим ходом запустит захват с ним. Остальные строки — честные
+        // отказы без кадра и без квитанции.
+        if (sceneResult === ASK_ROOM) noteSceneClarify(lease.scene.device, lease.scene.question);
+        result = { content: sceneResult, toolCalls: [], usage: null, model: "scene/direct" };
       } else {
-        throw e;
-      }
-    }
-    if (result.toolCalls.some(t => t.name === SCENE_TOOL_NAME)) {
-      const call = result.toolCalls[0];
-      const content = lease && sceneRunner && !result.invalidToolEnvelope && result.toolCalls.length === 1 && call.id && call.name === SCENE_TOOL_NAME
-        ? await sceneRunner(call.arguments, deadline, signal) : SCENE_UNAVAILABLE;
-      if (typeof content !== "string" && lease && !signal.aborted && Date.now() < deadline) {
-        const receipt = voiceReceipt(lease.id, lease.deadline, content.frame, content.description);
+        // Квитанция — только с кадром (включая UNCLEAR: снимок честный,
+        // вложение остаётся). Привязка к последней сцене — тоже только с кадром.
+        const receipt = voiceReceipt(lease.id, lease.deadline, sceneResult.frame, sceneResult.description);
         if (receipt) res.setHeader(VOICE_RECEIPT_HEADER, receipt);
+        recordLastScene(lease.scene.device, lease.scene.selector, lease.scene.question);
+        result = { content: sceneResult.description, toolCalls: [], usage: null, model: "scene/direct" };
       }
-      result = { ...result, content: typeof content === "string" ? content : content.description, toolCalls: [] };
+      usedModel = "scene/direct";
+    } else {
+      try {
+        result = await callModel(agent.model);
+      } catch (e) {
+        if (!lease && e instanceof LlmError && agent.fallback_model && !signal.aborted) {
+          fallbackUsed = true;
+          usedModel = agent.fallback_model;
+          result = await callModel(agent.fallback_model);
+        } else {
+          throw e;
+        }
+      }
+      if (result.toolCalls.some(t => t.name === SCENE_TOOL_NAME)) {
+        const call = result.toolCalls[0];
+        const content = sceneToolOffered && !result.invalidToolEnvelope && result.toolCalls.length === 1 && call.id && call.name === SCENE_TOOL_NAME
+          ? await sceneRunner(call.arguments, deadline, signal) : SCENE_UNAVAILABLE;
+        if (typeof content !== "string" && lease && !signal.aborted && Date.now() < deadline) {
+          const receipt = voiceReceipt(lease.id, lease.deadline, content.frame, content.description);
+          if (receipt) res.setHeader(VOICE_RECEIPT_HEADER, receipt);
+        }
+        result = { ...result, content: typeof content === "string" ? content : content.description, toolCalls: [] };
+      }
     }
     if (res.destroyed) return;
     meta.ok = true;

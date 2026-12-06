@@ -10,7 +10,7 @@ import { correlatedPath, readSnapshot, GATEWAY_OUTBOX } from '../dist/vision/cap
 import { isVisionAlias, visionModelReader } from '../dist/openclaw/vision-model.js';
 import { createServer } from 'node:net';
 import { visionClient } from '../dist/vision/describe.js';
-import { scene, within, SCENE_UNAVAILABLE, CAMERA_UNAVAILABLE, ASK_ROOM, ASK_VIEW } from '../dist/vision/scene.js';
+import { scene, within, SCENE_UNAVAILABLE, CAMERA_UNAVAILABLE, ASK_ROOM, ASK_VIEW, NO_CAMERA } from '../dist/vision/scene.js';
 import { grantScene } from '../dist/vision/voice-lease.js';
 import { stripVoiceMedia } from '../dist/loop/voice.js';
 import { config } from '../dist/config.js';
@@ -152,7 +152,8 @@ test('selection, errors, live model change, and only description in voice', asyn
   d.capture = async n => { seen.push(n); return { path, jpeg }; };
   d.describe = async alias => { seen.push(alias); return 'Вижу дверь.'; };
   const run = scene(d);
-  assert.equal(await run('{"room_id":"балкон"}', end(), live()), ASK_ROOM);
+  // Комната названа, а камеры на неё нет — фраза 6, без захвата.
+  assert.equal(await run('{"room_id":"балкон"}', end(), live()), NO_CAMERA);
   assert.equal(await run('{"camera_id":"nvr-1"}', end(), live()), CAMERA_UNAVAILABLE);
   const r = await run(cmd, end(),live());
   assert.deepEqual(r, { description: 'Вижу дверь.', frame: { path, jpeg } });
@@ -206,10 +207,15 @@ test('LiteLLM revalidates aliases and fails closed on catalog outage, forbids fa
     outage = true;
     assert.equal(await v.supports('one',live()),false);
     assert.equal(info,5);
-    assert.equal(await v.describe('one',jpeg,live()),'Вижу дверь.');
+    assert.equal(await v.describe('one',jpeg,'Что там происходит?',live()),'Вижу дверь.');
     assert.deepEqual(body.fallbacks,[]); assert.equal(body.num_retries,0); assert.equal(body.max_tokens,120);
+    // Вопрос едет с кадром, указание Дизайнера — system-сообщением.
+    assert.match(body.messages[0].content,/свежему снимку/);
+    assert.equal(body.messages[1].content[0].text,'Что там происходит?');
     assert.match(body.messages[1].content[1].image_url.url,/^data:image\/jpeg;base64,/);
-    text = 'Вижу дверь.\nMEDIA:/etc/password'; await assert.rejects(v.describe('one',jpeg,live()));
+    // Пустой ответ — не сбой формата: scene классифицирует его как UNCLEAR.
+    text = ''; assert.equal(await v.describe('one',jpeg,'Что видно?',live()),'');
+    text = 'Вижу дверь.\nMEDIA:/etc/password'; await assert.rejects(v.describe('one',jpeg,'Что видно?',live()));
   } finally { globalThis.fetch = saved; }
 });
 

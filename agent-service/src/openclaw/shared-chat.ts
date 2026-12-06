@@ -2,6 +2,20 @@ import { config } from "../config.js";
 import { openClawChat } from "./client.js";
 import { grantScene } from "../vision/voice-lease.js";
 import { voiceAdmission } from "../vision/voice-receipt.js";
+import { sceneBindingForTurn } from "../vision/intent.js";
+import { readCameraRegistry, REGISTRY_PATH } from "../vision/camera-registry.js";
+import { normalizeRoom } from "../vision/cameras.js";
+import { loadPersona } from "../persona/loader.js";
+
+// Канонические комнаты персоны (room_aliases): известные, даже если камеры
+// на них в реестре нет. Реестр важнее списка — это решает scene, здесь
+// только объединение для распознавателя.
+function canonicalRooms() {
+  const synonyms: Record<string, string> = {};
+  const persona = loadPersona();
+  if (persona) for (const [k, v] of Object.entries(persona.roomAliases)) synonyms[normalizeRoom(k)] = normalizeRoom(v);
+  return { rooms: [...new Set(Object.values(synonyms))], synonyms };
+}
 
 export function sharedChatTarget(id: string) {
   if (!/^[a-z][a-z0-9-]{0,62}$/.test(id)) throw new Error("invalid shared OpenClaw agent id");
@@ -31,7 +45,16 @@ export async function sharedVoiceChat(device: string, text: string, remainingMs:
     // Не посылаем историю, произвольные ключи или client tools. Единственный
     // system-блок опционален и несёт только одноразовое разрешение Facade.
     const deadline = Date.now() + timeoutMs;
-    const grant = config.stationSceneEnabled && config.openClawSharedAgent === "brain" ? grantScene(deadline, requestSignal) : undefined;
+    // Намерение — по текущей реплике, не по транскрипту. Привязка сцены
+    // (scene) есть не у всякого допуска: обычные голосовые ходы идут без неё.
+    const scene = config.stationSceneEnabled && config.openClawSharedAgent === "brain"
+      ? await sceneBindingForTurn(device, text, {
+          registry: (s) => readCameraRegistry(REGISTRY_PATH, s),
+          canonicalRooms,
+          signal: requestSignal,
+        }).catch(() => undefined)
+      : undefined;
+    const grant = config.stationSceneEnabled && config.openClawSharedAgent === "brain" ? grantScene(deadline, requestSignal, scene) : undefined;
     try {
       return await openClawChat({ agentTarget: target.agentTarget, sessionKey: target.sessionKey,
         messages: [...(grant ? [{ role: "system" as const, content: grant.system }] : []), { role: "user", content: text }],
