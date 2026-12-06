@@ -1,0 +1,51 @@
+# Прод рядом с живым агентом на Mac mini. Существующий compose агента не трогает.
+#
+# Сеть station-llm-prod (в compose агента имя station-llm): там только агент,
+# DNS-алиас agent -> 192.168.32.2. Сеть home не используем: на ней чужие сервисы.
+# Подсеть 192.168.88.0/24 в этой VM создавать нельзя: Docker пропишет маршрут
+# на мост и перекроет путь к колонкам и к настоящему HA.
+#
+# Порт наружу как у панели (3111) и агента (4100): Colima, portForwarder ssh,
+# слушает 0.0.0.0 VM и пробрасывает на хост. HA видит https://192.168.88.207:4120.
+#
+# Запись выключена. Включить можно только отдельным обновлением агента.
+# Секреты — файлы в ~/Documents/docker/station-llm-prod/secrets/ha-bridge/,
+# не в этом репозитории. Токен админа агента — копия AGENT_ADMIN_TOKEN
+# в agent-admin.token. Файл токена Home Assistant сюда не монтировать.
+
+name: station-llm-ha-bridge
+
+services:
+  ha-bridge:
+    image: station-llm-ha-bridge:prod
+    container_name: station-llm-ha-bridge
+    build: .
+    restart: unless-stopped
+    ports:
+      - "4120:4120"
+    networks:
+      station-llm:
+        aliases:
+          - ha-bridge
+    environment:
+      HA_BRIDGE_ID: station-llm
+      HA_BRIDGE_HOST: 0.0.0.0
+      HA_BRIDGE_PORT: "4120"
+      HA_BRIDGE_WRITES: "0"
+      HA_BRIDGE_SCOPES: "${HA_BRIDGE_SCOPES:-}"
+      STATIONS_LAN_SUBNET: "192.168.88"
+      AGENT_BASE_URL: http://agent:4101
+      AGENT_HOST_ALLOW: agent
+      HA_BRIDGE_TOKEN_FILE: /run/secrets/ha_bridge_token
+      AGENT_ADMIN_TOKEN_FILE: /run/secrets/agent_admin_token
+      HA_BRIDGE_TLS_CERT: /run/secrets/tls/bridge.crt
+      HA_BRIDGE_TLS_KEY: /run/secrets/tls/bridge.key
+    volumes:
+      - /Users/yaroslav/Documents/docker/station-llm-prod/secrets/ha-bridge/ha_bridge_token:/run/secrets/ha_bridge_token:ro
+      - /Users/yaroslav/Documents/docker/station-llm-prod/secrets/ha-bridge/agent-admin.token:/run/secrets/agent_admin_token:ro
+      - /Users/yaroslav/Documents/docker/station-llm-prod/secrets/ha-bridge/tls:/run/secrets/tls:ro
+
+networks:
+  station-llm:
+    external: true
+    name: station-llm-prod

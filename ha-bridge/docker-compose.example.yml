@@ -1,0 +1,39 @@
+# Пример. Подключать к той же внешней сети, что и agent-service (имя home).
+# Секреты — из файлов, не из этого примера. Порт наружу не публикуется:
+# Home Assistant ходит на адрес Mac mini в 192.168.88.0/24, его публикует
+# обратный прокси с сертификатом от закреплённого CA.
+services:
+  ha-bridge:
+    build: .
+    image: station-llm-ha-bridge:0.1.0
+    restart: unless-stopped
+    networks:
+      - home
+    environment:
+      HA_BRIDGE_ID: station-llm
+      HA_BRIDGE_PORT: "4120"
+      HA_BRIDGE_HOST: 0.0.0.0
+      AGENT_BASE_URL: http://agent-service:4101
+      STATIONS_LAN_SUBNET: "192.168.88"
+      HA_BRIDGE_WRITES: "0"
+      HA_BRIDGE_SCOPES: "${HA_BRIDGE_SCOPES:-}"
+      HA_BRIDGE_TURN_STATIONS: "${HA_BRIDGE_TURN_STATIONS:-}"
+      HA_BRIDGE_TOKEN_FILE: /run/secrets/ha_bridge_token
+      AGENT_ADMIN_TOKEN_FILE: /run/secrets/agent_admin_token
+      HA_BRIDGE_TLS_CERT: /run/secrets/tls/bridge.crt
+      HA_BRIDGE_TLS_KEY: /run/secrets/tls/bridge.key
+    secrets:
+      - ha_bridge_token
+      - agent_admin_token
+    volumes:
+      - ./secrets/tls:/run/secrets/tls:ro
+
+secrets:
+  ha_bridge_token:
+    file: ./secrets/ha_bridge_token
+  agent_admin_token:
+    file: ./secrets/agent_admin_token
+
+networks:
+  home:
+    external: true

@@ -1,0 +1,87 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Station adapter",
+        "description": "Adapter address on the home network. The adapter token, not a station key and not the agent token.",
+        "data": {
+          "host": "Address in 192.168.88.0/24",
+          "token": "Adapter token",
+          "ca_pem": "Pinned CA certificate (PEM)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "The adapter is unreachable, or the certificate did not match.",
+      "invalid_auth": "Wrong adapter token.",
+      "unknown": "The adapter answered in an unexpected way."
+    },
+    "abort": {
+      "already_configured": "This adapter is already added."
+    }
+  },
+  "config_subentries": {
+    "station": {
+      "entry_type": "Station",
+      "initiate_flow": {
+        "user": "Add a station"
+      },
+      "step": {
+        "user": {
+          "title": "Add a station",
+          "description": "Name and an IPv4 address from the home network. Port 5555 is filled in. The same address does not create a second station.",
+          "data": {
+            "name": "Name",
+            "address": "Address"
+          }
+        }
+      },
+      "error": {
+        "cannot_connect": "The adapter is unreachable.",
+        "invalid_auth": "Wrong adapter token.",
+        "rejected": "The address was rejected, or the bridge did not accept the station."
+      },
+      "abort": {
+        "already_configured": "A station with this address already exists."
+      }
+    }
+  },
+  "entity": {
+    "select": {
+      "station_voice": {
+        "name": "Station voice",
+        "state": {
+          "inherit": "Follow agent",
+          "default": "Synthesizer default",
+          "oksana": "Oksana"
+        }
+      }
+    },
+    "number": {
+      "voice_budget": {
+        "name": "Reply wait"
+      }
+    },
+    "button": {
+      "voice_budget_reset": {
+        "name": "Reset reply wait"
+      }
+    },
+    "sensor": {
+      "link": {
+        "name": "Link",
+        "state": {
+          "online": "online",
+          "observed": "seen",
+          "unknown": "no data"
+        }
+      },
+      "voice_control": {
+        "name": "Voice change",
+        "state": {
+          "unsupported": "Unsupported"
+        }
+      }
+    }
+  }
+}

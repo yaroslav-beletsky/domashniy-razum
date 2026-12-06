@@ -1,0 +1,14 @@
+{
+  "name": "ha-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Фиксированный адаптер agent-service для интеграции Home Assistant. Админ-токен агента наружу не отдаёт.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  }
+}
