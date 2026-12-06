@@ -83,12 +83,48 @@ export function catalogTargets(catalog: HaCatalog, states: HaEntityState[], acce
 }
 
 export type HomeChoice = { id: string; label: string };
-export type HomeTurnResult = { outcome: string; reason: string; text: string; operation_id: string; action: string; entity?: string; channel?: string | null; value?: string | number; execution: 'none' | 'read' | 'write' | 'dry_run'; service?: string; ms: number; choices?: HomeChoice[] };
+const HA_READ_FAILURES = ['ha_connect_failed', 'ha_disconnected', 'ha_timeout', 'ha_unauthorized', 'ha_request_failed', 'ha_token_missing', 'ha_invalid_response', 'ha_cancelled', 'ha_read_failed'] as const;
+type HomeReadCode = typeof HA_READ_FAILURES[number] | 'ok' | 'ha_disabled' | 'ha_budget';
+export type HomeReadDiagnostic = { source: 'catalog_ws' | 'states_rest' | 'admission'; code: HomeReadCode; ms: number; attempts: number; failures: HomeReadCode[] };
+export type HomeTurnResult = { outcome: string; reason: string; text: string; operation_id: string; action: string; entity?: string; channel?: string | null; value?: string | number; execution: 'none' | 'read' | 'write' | 'dry_run'; service?: string; ms: number; choices?: HomeChoice[]; haRead?: HomeReadDiagnostic[] };
 export interface HomeDispatchDeps {
-  catalog: () => Promise<HaCatalog>;
-  states: () => Promise<HaEntityState[]>;
+  catalog: (budgetMs: number, signal?: AbortSignal) => Promise<HaCatalog>;
+  states: (budgetMs: number, signal?: AbortSignal) => Promise<HaEntityState[]>;
   call: (entityId: string, action: Command['action'], opId: string, value?: string | number) => Promise<HomeResult>;
   now?: () => number;
+  readBudgetMs?: number;
+  signal?: AbortSignal;
+}
+
+async function readHa<T>(source: 'catalog_ws' | 'states_rest', read: (budgetMs: number, signal?: AbortSignal) => Promise<T>, deadline: number, now: () => number, signal?: AbortSignal): Promise<{ value?: T; diagnostic: HomeReadDiagnostic }> {
+  const started = now();
+  const failures: HomeReadCode[] = [];
+  let attempts = 0;
+  const finish = (code: HomeReadCode, value?: T) => ({ value, diagnostic: { source, code, ms: now() - started, attempts, failures } });
+  while (attempts < 2) {
+    if (signal?.aborted) return finish('ha_cancelled');
+    const remaining = deadline - now();
+    if (remaining <= 0) return finish('ha_budget');
+    // Reserve room for one more request even when the first one times out.
+    const budget = attempts++ === 0 ? Math.max(1, Math.floor(remaining / 2)) : remaining;
+    const timeout = AbortSignal.timeout(budget);
+    const attemptSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      const value = await read(budget, attemptSignal);
+      if (signal?.aborted) return finish('ha_cancelled');
+      if (now() >= deadline) return finish('ha_budget');
+      if (!timeout.aborted) return finish('ok', value);
+      failures.push('ha_timeout');
+    } catch (error) {
+      if (signal?.aborted) return finish('ha_cancelled');
+      const message = error instanceof Error ? error.message : '';
+      failures.push(timeout.aborted || error instanceof Error && error.name === 'TimeoutError' ? 'ha_timeout'
+        : HA_READ_FAILURES.find(code => code === message) ?? 'ha_read_failed');
+    }
+    const last = failures[failures.length - 1];
+    if (last === 'ha_unauthorized' || last === 'ha_token_missing' || last === 'ha_cancelled') return finish(last);
+  }
+  return finish(failures[failures.length - 1]);
 }
 
 export function homeVoice(reason: string, outcome: string, action: string, value?: string | number): string {
@@ -128,22 +164,33 @@ function readVoice(t: Target): { outcome: string; text: string } {
 }
 
 export async function dispatchHome(text: string, stationRoom: string | null, deps: HomeDispatchDeps, id = operationId(), chosenId?: string): Promise<HomeTurnResult | null> {
-  const started = (deps.now ?? Date.now)();
+  const now = deps.now ?? Date.now;
+  const started = now();
   const command = parseHomeCommand(text);
   const privateQuery = privateHomeQuestion(text);
   const read = command ? null : privateQuery ? { rest: '' } as Read : parseHomeRead(text);
   if (!command && !read) return null;
   const action = command?.action ?? (read?.sensor ? 'read_sensor' : 'read_state');
+  let haRead: HomeReadDiagnostic[] | undefined;
   const done = (reason: string, outcome: string, extra: Partial<HomeTurnResult> = {}): HomeTurnResult => ({
     action, value: command?.value, execution: 'none', reason, outcome, text: homeVoice(reason, outcome, action, command?.value),
-    operation_id: id, ms: (deps.now ?? Date.now)() - started, ...extra,
+    operation_id: id, ms: now() - started, ...(haRead ? { haRead } : {}), ...extra,
   });
   if (privateQuery) return done('safety_denied', 'denied');
   const raw = command?.rest ?? read!.rest;
   if (command && (/[＊*]|\b[a-z_]+\.[a-z0-9_]+\b/i.test(text) || /(?:^| )(?:и|или|либо|затем|потом|если|когда|не|все|оба)(?: |$)/.test(raw))) return done('ambiguous_target', 'clarification');
-  let catalog: HaCatalog, states: HaEntityState[];
-  try { [catalog, states] = await Promise.all([deps.catalog(), deps.states()]); }
-  catch { return done('ha_unavailable', command ? 'not_sent' : 'failed'); }
+  const deadline = started + (deps.readBudgetMs ?? 4000);
+  const [registry, live] = await Promise.all([
+    readHa('catalog_ws', deps.catalog, deadline, now, deps.signal),
+    readHa('states_rest', async (budget, signal) => {
+      const states = await deps.states(budget, signal);
+      if (!Array.isArray(states)) throw new Error('ha_invalid_response');
+      return states;
+    }, deadline, now, deps.signal),
+  ]);
+  haRead = [registry.diagnostic, live.diagnostic];
+  const catalog = registry.value, states = live.value;
+  if (!catalog || !states) return done('ha_unavailable', command ? 'not_sent' : 'failed');
   const allTargets = catalogTargets(catalog, states, command ? 'write' : 'read');
   const fullName = matchHomeLabel(allTargets, raw, t => t.labels);
   const scope = fullName.length ? { subject: raw, hits: [], explicit: false } : homeScope(catalog.areas, raw);
@@ -183,6 +230,7 @@ export async function dispatchHome(text: string, stationRoom: string | null, dep
 }
 
 export function providerDeps(home: ReturnType<typeof getHaHomeProvider>, stationId: number, budget?: number, signal?: AbortSignal): HomeDispatchDeps {
-  return { catalog: () => home.readCatalog(budget), states: () => home.restGet<HaEntityState[]>('/api/states', budget),
+  return { readBudgetMs: budget, signal, catalog: (ms, readSignal) => home.readCatalogOnce(ms, readSignal),
+    states: (ms, readSignal) => home.restGet<HaEntityState[]>('/api/states', ms, readSignal),
     call: (entity, action, id, value) => home.call(entity, action, value, id, stationId, budget, signal) };
 }

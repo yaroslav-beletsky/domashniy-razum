@@ -17,6 +17,7 @@ const { hashStationKey } = await import('../dist/auth.js');
 const { _setYandexServiceDepsForTests } = await import('../dist/lanes/yandex-service.js');
 const { getHaHomeProvider } = await import('../dist/home/ha.js');
 const { guardHome } = await import('../dist/home/guard.js');
+const { dispatchHome } = await import('../dist/home/dispatch.js');
 
 db.prepare(
   "insert into agents(slug,system_prompt,model,tools_enabled,max_rounds,budget_ms,max_tokens,memory_turns,created_at,updated_at) values('home','','mock','[]',3,12000,250,1,0,0)",
@@ -59,7 +60,7 @@ const states = [
 
 const calls = [];
 const ha = getHaHomeProvider();
-ha.readCatalog = async () => catalog;
+ha.readCatalog = ha.readCatalogOnce = async () => catalog;
 ha.restGet = async () => states;
 ha.call = async (entity, service, _data, opId) => {
   calls.push({ entity, service, opId });
@@ -249,8 +250,8 @@ test('household readings and climate telemetry use fast; privacy and equipment c
     add('climate.heating', 'Блок Альфа', 'climate0', 'off');
     add('switch.heating', 'Выключатель Бета', 'climate0', 'off');
     add('light.gamma', 'Лампа Гамма', 'climate0', 'off');
-    const saved = [ha.readCatalog, ha.restGet];
-    ha.readCatalog = async () => snapshot;
+    const saved = [ha.readCatalogOnce, ha.restGet];
+    ha.readCatalogOnce = async () => snapshot;
     ha.restGet = async () => samples;
     try {
       for (const [q, entity, answer] of checks) {
@@ -269,9 +270,75 @@ test('household readings and climate telemetry use fast; privacy and equipment c
       for (const id of ['climate.heating', 'switch.heating', 'light.gamma']) {
         assert.equal(guardHome(id, 'turn_on', undefined, { state: 'off' }, undefined, snapshot.devices[0]), 'safety_denied', id);
       }
-    } finally { [ha.readCatalog, ha.restGet] = saved; }
+    } finally { [ha.readCatalogOnce, ha.restGet] = saved; }
   });
   assert.deepEqual([calls.length, ocCalls], before);
+});
+
+for (const [source, method, knownCode] of [
+  ['catalog_ws', 'readCatalogOnce', 'ha_disconnected'],
+  ['states_rest', 'restGet', 'ha_connect_failed'],
+]) test(`${source}: retries only the failed read once and audits safe codes`, async () => {
+  const saved = ha[method];
+  const device = '192.168.88.48-5555';
+  const before = [calls.length, ocCalls];
+  let attempts = 0;
+  try {
+    await withApp(async port => {
+      ha[method] = async (...args) => {
+        if (++attempts === 1) throw new Error(knownCode);
+        return saved(...args);
+      };
+      const read = await post(port, office, 'Какая температура?');
+      assert.equal(read.body.choices[0].message.content, '0 градусов по Цельсию.');
+      let a = lastAudit('dispatch.turn', device);
+      assert.deepEqual([a.route, a.outcome, attempts], ['fast', 'answered', 2]);
+      const { ms, ...diagnostic } = a.ha_read.find(x => x.source === source);
+      assert.ok(ms >= 0);
+      assert.deepEqual(diagnostic, { source, code: 'ok', attempts: 2, failures: [knownCode] });
+      assert.equal(a.ha_read.find(x => x.source !== source).attempts, 1);
+
+      attempts = 0;
+      ha[method] = async () => {
+        if (++attempts === 1) throw new Error(knownCode);
+        throw new Error('test-private-error-material');
+      };
+      const fail = await post(port, office, 'Какая температура?');
+      assert.equal(fail.body.choices[0].message.content, 'Дом сейчас недоступен.');
+      a = lastAudit('dispatch.turn', device);
+      const bad = a.ha_read.find(x => x.source === source);
+      assert.deepEqual([a.reason_code, bad.code, bad.attempts, attempts, bad.failures], ['ha_unavailable', 'ha_read_failed', 2, 2, [knownCode, 'ha_read_failed']]);
+      assert.doesNotMatch(JSON.stringify(a), /test-private-error-material|Какая температура/);
+    });
+    assert.deepEqual([calls.length, ocCalls], before);
+  } finally { ha[method] = saved; }
+});
+
+test('a failed home write is never retried by the reader', async () => {
+  const saved = ha.call;
+  let writes = 0;
+  ha.call = async () => { writes++; throw new Error('service failed'); };
+  try {
+    await withApp(async port => {
+      const r = await post(port, office, 'Включи торшер');
+      assert.equal(r.body.choices[0].message.content, 'Не смогла подтвердить результат.');
+      const a = lastAudit('dispatch.turn', '192.168.88.48-5555');
+      assert.deepEqual([a.reason_code, writes, ...a.ha_read.map(x => x.attempts)], ['ha_unavailable', 1, 1, 1]);
+    });
+  } finally { ha.call = saved; }
+});
+
+test('read budget and cancellation stop retries without surfacing raw errors', async () => {
+  let time = 0;
+  const controller = new AbortController();
+  const deps = { now: () => time, readBudgetMs: 200, catalog: async () => catalog, call: () => assert.fail('unexpected write') };
+  const expired = await dispatchHome('Какая температура?', 'Кабинет', { ...deps, states: async () => { time = 200; throw new Error('ha_timeout'); } });
+  assert.equal(expired.reason, 'ha_unavailable');
+  assert.deepEqual(expired.haRead.find(d => d.source === 'states_rest'), { source: 'states_rest', code: 'ha_budget', ms: 200, attempts: 1, failures: ['ha_timeout'] });
+  time = 0;
+  const canceled = await dispatchHome('Какая температура?', 'Кабинет', { ...deps, signal: controller.signal, states: async () => { controller.abort(); throw new Error('test-private-error-material'); } });
+  assert.equal(canceled.reason, 'ha_unavailable');
+  assert.deepEqual(canceled.haRead.find(d => d.source === 'states_rest'), { source: 'states_rest', code: 'ha_cancelled', ms: 0, attempts: 1, failures: [] });
 });
 
 test('музыка идёт явным сервисным интентом, свет не трогает', async () => {

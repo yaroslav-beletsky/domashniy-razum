@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { audit, db, type AgentRow, type StationRow } from '../db.js';
-import { dispatchHome, homeVoice, matchHomeLabel, parseHomeCommand, parseHomeRead, providerDeps, type HomeChoice } from '../home/dispatch.js';
+import { dispatchHome, homeVoice, matchHomeLabel, parseHomeCommand, parseHomeRead, providerDeps, type HomeChoice, type HomeReadDiagnostic } from '../home/dispatch.js';
 import { getHaHomeProvider } from '../home/ha.js';
 import { privateHomeQuestion } from '../home/guard.js';
 import { haEnabled } from '../home/mapping.js';
@@ -42,7 +42,7 @@ async function dispatchVoiceOnce(agent: AgentRow, station: StationRow, text: str
   const previous = pending.get(station.id);
   pending.delete(station.id);
   const done = (route: 'fast' | 'brain', action: string, outcome: string, reason: string, content: string, extra: {
-    service?: string; entity?: string; channel?: string | null; value?: string | number; execution?: string;
+    service?: string; entity?: string; channel?: string | null; value?: string | number; execution?: string; haRead?: HomeReadDiagnostic[];
   } = {}) => {
     if (auditedTurn.get(station.id, id)) return { text: content, outcome, route, operation_id: id };
     if (route === 'fast' && !auditedGuard.get(station.id, id)) {
@@ -51,7 +51,7 @@ async function dispatchVoiceOnce(agent: AgentRow, station: StationRow, text: str
     audit('dispatch.turn', { operation_id: id, occurred_at: new Date().toISOString(), station_id: station.id, route,
       actor: 'station', requested_action: action, service: extra.service ?? null, entity_id: extra.entity ?? null,
       channel: extra.channel ?? null, requested_value: extra.value ?? null, reason_code: reason, execution: extra.execution ?? 'none',
-      outcome, latency_ms: Date.now() - window.startedAt, error: null }, station.id, agent.id);
+      outcome, latency_ms: Date.now() - window.startedAt, error: null, ...(extra.haRead ? { ha_read: extra.haRead } : {}) }, station.id, agent.id);
     return { text: content, outcome, route, operation_id: id };
   };
   if (privateHomeQuestion(text)) {
@@ -73,7 +73,10 @@ async function dispatchVoiceOnce(agent: AgentRow, station: StationRow, text: str
     selectedRoute('ha');
     const action = command?.action ?? (read?.sensor ? 'read_sensor' : 'read_state');
     const step = Math.min(config.homeHaBudgetMs, Math.floor((window.gatewayDeadlineAt - Date.now()) / 2));
-    if (!haEnabled() || step <= 0 || signal?.aborted) return done('fast', action, command ? 'not_sent' : 'failed', 'ha_unavailable', command ? 'Дом сейчас недоступен. Команду не отправляла.' : 'Дом сейчас недоступен.');
+    const admission = signal?.aborted ? 'ha_cancelled' : step <= 0 ? 'ha_budget' : !haEnabled() ? 'ha_disabled' : null;
+    if (admission) return done('fast', action, command ? 'not_sent' : 'failed', 'ha_unavailable', homeVoice('ha_unavailable', command ? 'not_sent' : 'failed', action), {
+      haRead: [{ source: 'admission', code: admission, ms: 0, attempts: 0, failures: [] }],
+    });
     const deps = providerDeps(getHaHomeProvider(), station.id, step, signal);
     const call = deps.call;
     deps.call = (...args) => signal?.aborted || Date.now() + step > window.gatewayDeadlineAt

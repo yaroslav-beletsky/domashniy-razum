@@ -150,19 +150,23 @@ export class HaHomeProvider implements HomeProvider {
     }
   }
   /** Read-only REST GET (home.query): только /api/states, только GET, коды ошибок ha_*. */
-  async restGet<T = any>(path: string, budgetMs?: number): Promise<T> {
+  async restGet<T = any>(path: string, budgetMs?: number, signal?: AbortSignal): Promise<T> {
     if (!HA_READ_PATHS.has(path)) throw new Error('ha_path_forbidden');
+    if (signal?.aborted) throw new Error('ha_cancelled');
     let token: string;
     try { token = this.token(); } catch { throw new Error('ha_token_missing'); }
+    const timeout = AbortSignal.timeout(Math.max(1, budgetMs ?? this.options.budgetMs));
+    const transportSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const transportError = (error: unknown) => signal?.aborted ? 'ha_cancelled'
+      : timeout.aborted || error instanceof Error && error.name === 'TimeoutError' ? 'ha_timeout' : 'ha_connect_failed';
     let r: Response;
     try {
-      r = await (this.options.fetch ?? fetch)(this.endpoint(path), { method: 'GET', headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(Math.max(1, budgetMs ?? this.options.budgetMs)) });
-    } catch (e) {
-      throw new Error((e as Error)?.name === 'TimeoutError' ? 'ha_timeout' : 'ha_connect_failed');
-    }
+      r = await (this.options.fetch ?? fetch)(this.endpoint(path), { method: 'GET', headers: { Authorization: `Bearer ${token}` }, signal: transportSignal });
+    } catch (e) { throw new Error(transportError(e)); }
     if (r.status === 401 || r.status === 403) throw new Error('ha_unauthorized');
     if (!r.ok) throw new Error('ha_request_failed');
-    return await r.json() as T;
+    try { return await r.json() as T; }
+    catch (e) { throw new Error(e instanceof SyntaxError ? 'ha_invalid_response' : transportError(e)); }
   }
   /** Каталог для home.query: реестры HA по разовому authenticated-сокету — только
    *  auth и команды из HA_READ_COMMANDS; без подписок и вызовов сервисов, соединение
@@ -181,7 +185,9 @@ export class HaHomeProvider implements HomeProvider {
       }
     }
   }
-  private async readCatalogOnce(budgetMs: number): Promise<HaCatalog> {
+  /** One fresh socket per attempt. The voice dispatcher owns its retry budget. */
+  async readCatalogOnce(budgetMs: number, signal?: AbortSignal): Promise<HaCatalog> {
+    if (signal?.aborted) throw new Error('ha_cancelled');
     let token: string;
     try { token = this.token(); } catch { throw new Error('ha_token_missing'); }
     const commands = HA_READ_COMMANDS;
@@ -193,13 +199,16 @@ export class HaHomeProvider implements HomeProvider {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         try { ws?.close(); } catch { /* already closed */ }
         if (code) reject(new Error(code)); else resolve(value!);
       };
+      const abort = () => finish('ha_cancelled');
       const send = (message: Record<string, unknown>): void => {
         try { ws!.send(JSON.stringify(message)); } catch { finish('ha_connect_failed'); }
       };
       timer = setTimeout(() => finish('ha_timeout'), budgetMs);
+      signal?.addEventListener('abort', abort, { once: true });
       try { ws = (this.options.socket ?? (url => new WebSocket(url)))(this.endpoint('/api/websocket').replace(/^http/, 'ws')); }
       catch { finish('ha_connect_failed'); return; }
       const results: any[] = [];
