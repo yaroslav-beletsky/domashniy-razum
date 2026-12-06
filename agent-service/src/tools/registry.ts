@@ -442,14 +442,14 @@ export async function executeToolCall(
   if (desc.name === "home.query") {
     const parsed = parseHomeQueryArgs(args);
     if ("error" in parsed) {
-      audit("tools.call", { turn_id: ctx.turnId, tool: name, outcome: "rejected", reason: parsed.error }, ctx.station.id, ctx.agent.id);
+      audit("tools.call", { turn_id: ctx.turnId, tool: name, outcome: "rejected", reason: "invalid_arguments" }, ctx.station.id, ctx.agent.id);
       return result(false, JSON.stringify({ ok: false, outcome: "rejected", reason: parsed.error }), {
         outcome: "rejected",
         voice: "Не поняла, что именно показать",
       });
     }
     const a = parsed.args;
-    const brief = { what: a.what, area: a.area, name: a.name, domain: a.domain };
+    const brief = { what: a.what, domain: a.domain };
     // Только чтение: dry_run его не блокирует, исполнитель и guardHome
     // (записи turn_on/turn_off по точному entity_id) здесь не участвуют.
     const r = await getHomeQuery().run(a, Math.min(desc.timeout_ms, Math.max(1, ctx.remainingMs())));

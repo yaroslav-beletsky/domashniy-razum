@@ -1,5 +1,6 @@
 import type { HaArea, HaCatalog } from './ha.js';
 import { getHaHomeProvider } from './ha.js';
+import type { CatalogLease } from './catalog-sync.js';
 import { privateHomeQuestion, safetyDenied, type HomeAction } from './guard.js';
 import type { HaEntityState } from './query.js';
 import type { HomeResult } from './types.js';
@@ -83,14 +84,14 @@ export function catalogTargets(catalog: HaCatalog, states: HaEntityState[], acce
 }
 
 export type HomeChoice = { id: string; label: string };
-const HA_READ_FAILURES = ['ha_connect_failed', 'ha_disconnected', 'ha_timeout', 'ha_unauthorized', 'ha_request_failed', 'ha_token_missing', 'ha_invalid_response', 'ha_cancelled', 'ha_read_failed'] as const;
+const HA_READ_FAILURES = ['ha_connect_failed', 'ha_disconnected', 'ha_timeout', 'ha_unauthorized', 'ha_request_failed', 'ha_token_missing', 'ha_invalid_response', 'ha_cancelled', 'ha_read_failed', 'ha_catalog_syncing', 'ha_catalog_changed', 'ha_catalog_expired'] as const;
 type HomeReadCode = typeof HA_READ_FAILURES[number] | 'ok' | 'ha_disabled' | 'ha_budget';
 export type HomeReadDiagnostic = { source: 'catalog_ws' | 'states_rest' | 'admission'; code: HomeReadCode; ms: number; attempts: number; failures: HomeReadCode[] };
 export type HomeTurnResult = { outcome: string; reason: string; text: string; operation_id: string; action: string; entity?: string; channel?: string | null; value?: string | number; execution: 'none' | 'read' | 'write' | 'dry_run'; service?: string; ms: number; choices?: HomeChoice[]; haRead?: HomeReadDiagnostic[] };
 export interface HomeDispatchDeps {
-  catalog: (budgetMs: number, signal?: AbortSignal) => Promise<HaCatalog>;
+  catalog: (budgetMs: number, signal?: AbortSignal) => Promise<CatalogLease>;
   states: (budgetMs: number, signal?: AbortSignal) => Promise<HaEntityState[]>;
-  call: (entityId: string, action: Command['action'], opId: string, value?: string | number) => Promise<HomeResult>;
+  call: (entityId: string, action: Command['action'], opId: string, value?: string | number, targetCurrent?: () => boolean) => Promise<HomeResult>;
   now?: () => number;
   readBudgetMs?: number;
   signal?: AbortSignal;
@@ -101,12 +102,13 @@ async function readHa<T>(source: 'catalog_ws' | 'states_rest', read: (budgetMs: 
   const failures: HomeReadCode[] = [];
   let attempts = 0;
   const finish = (code: HomeReadCode, value?: T) => ({ value, diagnostic: { source, code, ms: now() - started, attempts, failures } });
-  while (attempts < 2) {
+  const maxAttempts = source === 'catalog_ws' ? 1 : 2;
+  while (attempts < maxAttempts) {
     if (signal?.aborted) return finish('ha_cancelled');
     const remaining = deadline - now();
     if (remaining <= 0) return finish('ha_budget');
     // Reserve room for one more request even when the first one times out.
-    const budget = attempts++ === 0 ? Math.max(1, Math.floor(remaining / 2)) : remaining;
+    const budget = attempts++ === 0 && maxAttempts > 1 ? Math.max(1, Math.floor(remaining / 2)) : remaining;
     const timeout = AbortSignal.timeout(budget);
     const attemptSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
@@ -122,7 +124,7 @@ async function readHa<T>(source: 'catalog_ws' | 'states_rest', read: (budgetMs: 
         : HA_READ_FAILURES.find(code => code === message) ?? 'ha_read_failed');
     }
     const last = failures[failures.length - 1];
-    if (last === 'ha_unauthorized' || last === 'ha_token_missing' || last === 'ha_cancelled') return finish(last);
+    if (last === 'ha_unauthorized' || last === 'ha_token_missing' || last === 'ha_cancelled' || last === 'ha_catalog_changed') return finish(last);
   }
   return finish(failures[failures.length - 1]);
 }
@@ -180,17 +182,26 @@ export async function dispatchHome(text: string, stationRoom: string | null, dep
   const raw = command?.rest ?? read!.rest;
   if (command && (/[＊*]|\b[a-z_]+\.[a-z0-9_]+\b/i.test(text) || /(?:^| )(?:и|или|либо|затем|потом|если|когда|не|все|оба)(?: |$)/.test(raw))) return done('ambiguous_target', 'clarification');
   const deadline = started + (deps.readBudgetMs ?? 4000);
-  const [registry, live] = await Promise.all([
-    readHa('catalog_ws', deps.catalog, deadline, now, deps.signal),
-    readHa('states_rest', async (budget, signal) => {
-      const states = await deps.states(budget, signal);
-      if (!Array.isArray(states)) throw new Error('ha_invalid_response');
-      return states;
-    }, deadline, now, deps.signal),
-  ]);
-  haRead = [registry.diagnostic, live.diagnostic];
-  const catalog = registry.value, states = live.value;
-  if (!catalog || !states) return done('ha_unavailable', command ? 'not_sent' : 'failed');
+  const registry = await readHa('catalog_ws', deps.catalog, deadline, now, deps.signal);
+  haRead = [registry.diagnostic];
+  const stale = () => {
+    registry.diagnostic.code = deps.signal?.aborted ? 'ha_cancelled' : now() >= deadline ? 'ha_budget' : 'ha_catalog_changed';
+    return done('ha_unavailable', command ? 'not_sent' : 'failed');
+  };
+  const lease = registry.value;
+  if (!lease) return done('ha_unavailable', command ? 'not_sent' : 'failed');
+  if (!lease.current()) return stale();
+  const live = await readHa('states_rest', async (budget, signal) => {
+    if (!lease.current()) throw new Error('ha_catalog_changed');
+    const states = await deps.states(budget, signal);
+    if (!Array.isArray(states)) throw new Error('ha_invalid_response');
+    return states;
+  }, deadline, now, deps.signal);
+  haRead.push(live.diagnostic);
+  const states = live.value;
+  if (!lease.current() || deps.signal?.aborted || now() >= deadline) return stale();
+  if (!states) return done('ha_unavailable', command ? 'not_sent' : 'failed');
+  const catalog = lease.catalog;
   const allTargets = catalogTargets(catalog, states, command ? 'write' : 'read');
   const fullName = matchHomeLabel(allTargets, raw, t => t.labels);
   const scope = fullName.length ? { subject: raw, hits: [], explicit: false } : homeScope(catalog.areas, raw);
@@ -206,6 +217,7 @@ export async function dispatchHome(text: string, stationRoom: string | null, dep
   const hits = exact.length ? exact : generic ? targets.filter(t => t.lamp) : sensorClass
     ? targets.filter(t => t.domain === 'sensor' && t.state?.attributes?.device_class === sensorClass)
     : tail !== subject ? matchHomeLabel(targets, tail, t => t.labels) : [];
+  if (!lease.current() || deps.signal?.aborted || now() >= deadline) return stale();
   const selected = chosenId ? hits.filter(t => t.id === chosenId) : hits;
   const visible = selected.filter(t => !t.hidden);
   if (!visible.length) return done(selected.length ? 'safety_denied' : 'not_found', 'denied');
@@ -220,17 +232,17 @@ export async function dispatchHome(text: string, stationRoom: string | null, dep
   if (!command) return done('allowed', 'answered', { ...target, ...readVoice(t), execution: 'read' });
   if (action === 'unknown' || t.domain === 'cover') return done('unsupported_action', 'denied', target);
   let r: HomeResult;
-  try { r = await deps.call(t.id, command.action, id, command.value); }
-  catch { return done('ha_unavailable', 'failed', { ...target, text: 'Не смогла подтвердить результат.' }); }
+  try { r = await deps.call(t.id, command.action, id, command.value, lease.current); }
+  catch { return done('ha_unavailable', 'failed', { ...(lease.current() ? target : {}), text: 'Не смогла подтвердить результат.' }); }
   const reason = r.outcome === 'executed' || r.outcome === 'no_change' || r.reason === 'entity_unavailable' || (r.outcome === 'unconfirmed' && r.reason === 'confirmation_timeout') ? 'allowed'
     : ['safety_denied', 'not_found', 'unsupported_action', 'invalid_action_data', 'station_dry_run', 'station_mode_unknown'].includes(r.reason) ? r.reason : 'ha_unavailable';
   const outcome = r.outcome === 'executed' ? 'confirmed' : r.execution === 'dry_run' ? 'simulated' : r.reason === 'entity_unavailable' ? 'entity_unavailable' : r.outcome === 'unavailable' ? 'not_sent' : r.outcome === 'rejected' ? 'denied' : r.outcome;
-  return done(reason, outcome, { ...(reason === 'safety_denied' || reason === 'not_found' ? {} : target), execution: r.outcome === 'executed' ? 'write' : r.execution ?? 'none',
+  return done(reason, outcome, { ...(!lease.current() || r.reason === 'catalog_changed' || reason === 'safety_denied' || reason === 'not_found' ? {} : target), execution: r.outcome === 'executed' ? 'write' : r.execution ?? 'none',
     service: r.outcome === 'executed' || r.outcome === 'unconfirmed' ? (action === 'turn_off' ? 'turn_off' : 'turn_on') : undefined });
 }
 
 export function providerDeps(home: ReturnType<typeof getHaHomeProvider>, stationId: number, budget?: number, signal?: AbortSignal): HomeDispatchDeps {
-  return { readBudgetMs: budget, signal, catalog: (ms, readSignal) => home.readCatalogOnce(ms, readSignal),
-    states: (ms, readSignal) => home.restGet<HaEntityState[]>('/api/states', ms, readSignal),
-    call: (entity, action, id, value) => home.call(entity, action, value, id, stationId, budget, signal) };
+  return { readBudgetMs: budget, signal, catalog: (ms, readSignal) => home.catalogLease(ms, readSignal),
+    states: (ms, readSignal) => home.readVoiceStates(ms, readSignal),
+    call: (entity, action, id, value, targetCurrent) => home.call(entity, action, value, id, stationId, budget, signal, targetCurrent) };
 }

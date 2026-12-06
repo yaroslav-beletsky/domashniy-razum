@@ -9,6 +9,7 @@
 // домен, состояние, единица и один важный атрибут.
 import { config } from '../config.js';
 import { getHaHomeProvider, type HaArea, type HaCatalog, type HaDevice } from './ha.js';
+import type { CatalogLease } from './catalog-sync.js';
 import { safetyDenied } from './guard.js';
 
 export type { HaArea, HaDevice, HaCatalog } from './ha.js';
@@ -17,15 +18,12 @@ export type { HaArea, HaDevice, HaCatalog } from './ha.js';
 export const HOME_READ_DOMAINS = ['sensor', 'binary_sensor', 'light', 'switch', 'cover', 'weather'] as const;
 /** Из них фильтр `domain` в аргументах (weather читается, но не фильтруется). */
 export const HOME_QUERY_DOMAINS = ['sensor', 'binary_sensor', 'light', 'switch', 'cover'] as const;
-export const HOME_QUERY_CATALOG_TTL_MS = 15_000;
 /** Больше N совпавших состояний — неоднозначно: модель уточняет, а не выбирает. */
 export const HOME_QUERY_MAX_STATES = 5;
 const MAX_DEVICES = 20;
 const MAX_ENTITIES = 8;
 const MAX_CANDIDATES = 8;
 const MAX_AREAS = 40;
-/** Каталог для state — вспомогательный: не тратим на него весь бюджет. */
-const CATALOG_MS = 1_500;
 /** Категории сущностей, которых нет в списке устройств: диагностика и настройка. */
 const LIST_SKIP_CATEGORIES = ['diagnostic', 'config'];
 
@@ -45,24 +43,18 @@ export interface HomeQueryResult {
   summary: { matches?: number; entities?: string[]; reason?: string };
 }
 export interface HomeQueryOptions {
-  /** Production queries must have the registry before disclosing a target. */
-  requireCatalog?: boolean;
-  /** Свежие состояния: REST GET /api/states (HaHomeProvider.restGet), без кэша. */
+  /** Свежие состояния провайдера, без кэша. */
   states: (budgetMs: number) => Promise<HaEntityState[]>;
-  /** Каталог HA — реестры комнат, устройств и сущностей (HaHomeProvider.readCatalog). */
-  catalog: (budgetMs: number) => Promise<HaCatalog>;
-  catalogTtlMs?: number;
-  now?: () => number;
+  lease: (budgetMs: number) => Promise<CatalogLease>;
 }
 
-interface Catalog { at: number; areas: HaArea[]; devices: HaDevice[]; entities: HaCatalog['entities']; error?: string }
+type Catalog = HaCatalog & Pick<CatalogLease, 'current'>;
 /** Сущность из реестра сущностей: устройство (если есть) и комната. */
 interface RegistryEntry { entity_id: string; device?: HaDevice; area_id?: string; category?: string; registryName?: string }
 interface Row { entity_id: string; domain: string; name: string; state: string; unit?: string; extra?: Record<string, number>; area_id?: string; area?: string; device_id?: string; device?: string; deviceClass?: string }
 type Base = { what: HomeQueryWhat; area?: string; name?: string; domain?: string };
 
 const norm = (s: unknown): string => String(s ?? '').toLowerCase().replace(/ё/g, 'е').replace(/[_\-.]+/g, ' ').replace(/\s+/g, ' ').trim();
-const asArray = (v: unknown): any[] => (Array.isArray(v) ? v : []);
 const isReadDomain = (domain: string): boolean => (HOME_READ_DOMAINS as readonly string[]).includes(domain);
 const deviceName = (d: HaDevice): string => String(d.name_by_user || d.name || d.id);
 const nameFromId = (id: string): string => id.split('.').slice(1).join('.').replace(/_/g, ' ');
@@ -180,32 +172,12 @@ function speech(r: Row): string {
 const clip = (s: string, limit: number): string => (s.length > limit ? `${s.slice(0, limit - 1)}…` : s);
 
 export class HomeQuery {
-  private catalog?: Catalog;
   constructor(private readonly options: HomeQueryOptions) {}
 
-  /** Каталог areas/devices/entities с кэшем на TTL. Сбой запоминается на тот же TTL:
-   * state-запрос продолжает работать по одним состояниям, areas/devices честно сообщают ошибку. */
-  private async loadCatalog(budgetMs: number, required?: boolean): Promise<Catalog> {
-    const now = this.options.now ?? Date.now;
-    const ttl = this.options.catalogTtlMs ?? HOME_QUERY_CATALOG_TTL_MS;
-    if (this.catalog && now() - this.catalog.at < ttl) {
-      if (required && this.catalog.error) throw new Error(this.catalog.error);
-      return this.catalog;
-    }
-    const budget = Math.max(1, Math.min(budgetMs, CATALOG_MS));
-    try {
-      const c = await this.options.catalog(budget);
-      this.catalog = {
-        at: now(),
-        areas: asArray(c?.areas).filter(a => typeof a?.area_id === 'string' && typeof a.name === 'string'),
-        devices: asArray(c?.devices).filter(d => typeof d?.id === 'string' && !d.disabled_by),
-        entities: asArray(c?.entities).filter(e => typeof e?.entity_id === 'string' && !e.disabled_by),
-      };
-    } catch (e) {
-      this.catalog = { at: now(), areas: [], devices: [], entities: [], error: reasonOf(e) };
-    }
-    if (required && this.catalog.error) throw new Error(this.catalog.error);
-    return this.catalog;
+  private async loadCatalog(budgetMs: number): Promise<Catalog> {
+    const lease = await this.options.lease?.(budgetMs);
+    if (!lease) throw new Error('ha_catalog_syncing');
+    return { ...lease.catalog, current: lease.current };
   }
   /** Реестр сущностей → устройство и комната каждой сущности. Комната сущности
    * важнее комнаты устройства (как в HA); сущности отключённых устройств отбрасываются. */
@@ -223,17 +195,18 @@ export class HomeQuery {
     }
     return m;
   }
-  private async states(budgetMs: number): Promise<HaEntityState[]> {
-    return asArray(await this.options.states(budgetMs)) as HaEntityState[];
-  }
-
   async run(args: HomeQueryArgs, budgetMs: number): Promise<HomeQueryResult> {
     const t0 = Date.now();
     const left = () => Math.max(1, budgetMs - (Date.now() - t0));
     try {
-      if (args.what === 'areas') return this.areas(await this.loadCatalog(left(), true), Date.now() - t0);
-      if (args.what === 'devices') return await this.devices(args, left, t0);
-      return await this.state(args, left, t0);
+      let r: HomeQueryResult;
+      if (args.what === 'areas') {
+        const catalog = await this.loadCatalog(left());
+        this.check(catalog);
+        r = this.areas(catalog, Date.now() - t0);
+      } else r = args.what === 'devices' ? await this.devices(args, left, t0) : await this.state(args, left, t0);
+      if (Date.now() - t0 >= budgetMs) throw new Error('ha_timeout');
+      return r;
     } catch (e) {
       const reason = reasonOf(e);
       return {
@@ -243,9 +216,13 @@ export class HomeQuery {
     }
   }
 
+  private check(catalog: Catalog) {
+    if (!catalog.current()) throw new Error('ha_catalog_changed');
+  }
+
   private areas(catalog: Catalog, ms: number): HomeQueryResult {
     const counts = new Map<string, number>();
-    for (const d of catalog.devices) if (d.area_id) counts.set(d.area_id, (counts.get(d.area_id) ?? 0) + 1);
+    for (const d of catalog.devices) if (d.area_id && !d.disabled_by) counts.set(d.area_id, (counts.get(d.area_id) ?? 0) + 1);
     const list = [...catalog.areas].sort((a, b) => a.name.localeCompare(b.name, 'ru')).map(a => ({ name: a.name, id: a.area_id, devices: counts.get(a.area_id) ?? 0 }));
     return {
       ok: true, outcome: list.length ? 'ok' : 'empty', ms, summary: { matches: list.length },
@@ -255,23 +232,21 @@ export class HomeQuery {
 
   private async devices(args: HomeQueryArgs, left: () => number, t0: number): Promise<HomeQueryResult> {
     const ms = Date.now() - t0;
-    const catalog = await this.loadCatalog(left(), true);
+    const catalog = await this.loadCatalog(left());
+    this.check(catalog);
     const reg = this.registry(catalog);
     const base: Base = { what: 'devices', area: args.area, name: args.name, domain: args.domain };
-    let scope = catalog.devices;
+    // Load the fresh privacy context before returning a list or clarification.
+    const states = await this.options.states(left());
+    this.check(catalog);
     let area: HaArea | undefined;
     if (args.area) {
       const r = resolveArea(catalog.areas, args.area);
       if (r.candidates?.length) return areaCandidates(base, r.candidates, ms);
       if (!r.area) return emptyResult(base, catalog.areas, ms);
       area = r.area;
-      scope = scope.filter(d => d.area_id === area!.area_id);
       base.area = area.name;
     }
-    // В боевом маршруте нужны и свежие состояния: там может быть защитный
-    // класс или имя, которого ещё нет в реестре.
-    let states: HaEntityState[] = [];
-    try { states = await this.states(left()); } catch (error) { if (this.options.requireCatalog) throw error; }
     const names = new Map(states.map(s => [String(s?.entity_id ?? ''), friendlyName(s)]));
     const stateById = new Map(states.map(s => [s.entity_id, s]));
     const entities = new Map(catalog.entities.map(e => [e.entity_id, e]));
@@ -288,7 +263,8 @@ export class HomeQuery {
     for (const id of ids) {
       const device = reg.get(id)?.device;
       const entity = entities.get(id);
-      if ((entity?.device_id && !device) || safetyDenied(id, entity, device, stateById.get(id), 'read')) continue;
+      const state = stateById.get(id);
+      if (!entity || !state || entity.disabled_by || device?.disabled_by || (entity.device_id && !device) || safetyDenied(id, entity, device, state, 'read')) continue;
       // Имя устройства совпало («климат») — показываем все его сущности, иначе только совпавшие по имени.
       const deviceHit = Boolean(q && device && norm(deviceName(device)).includes(q));
       if (!inArea(id) || !(deviceHit ? entityOk(id) && listed(id) : entityWanted(id))) continue;
@@ -314,16 +290,18 @@ export class HomeQuery {
 
   private async state(args: HomeQueryArgs, left: () => number, t0: number): Promise<HomeQueryResult> {
     const ms = () => Date.now() - t0;
-    // Состояния — обязательные и всегда свежие; каталог грузится параллельно и
-    // с укороченным бюджетом: его потеря не должна съесть время state-запроса.
-    const [states, catalog] = await Promise.all([this.states(left()), this.loadCatalog(left(), this.options.requireCatalog)]);
+    // Pin the catalog before REST, then recheck the same generation.
+    const catalog = await this.loadCatalog(left());
+    this.check(catalog);
+    const states = await this.options.states(left());
+    this.check(catalog);
     const areas = catalog.areas;
     const reg = this.registry(catalog);
     const entities = new Map(catalog.entities.map(e => [e.entity_id, e]));
     let rows = buildRows(states.filter(s => {
       const entity = entities.get(s.entity_id);
       const device = reg.get(s.entity_id)?.device;
-      return !(entity?.device_id && !device) && !safetyDenied(s.entity_id, entity, device, s, 'read');
+      return !!entity && !entity.disabled_by && !device?.disabled_by && !(entity.device_id && !device) && !safetyDenied(s.entity_id, entity, device, s, 'read');
     }), areas, reg);
     // Без имени диагностика и настройка (lqi/rssi, батарея) в выдачу не попадают —
     // как в списке устройств; по имени они находятся.
@@ -418,8 +396,7 @@ export function homeQueryAvailable(): boolean { return Boolean(config.homeHaUrl 
 let shared: HomeQuery | undefined;
 export function getHomeQuery(): HomeQuery {
   return shared ??= new HomeQuery({
-    requireCatalog: true,
-    states: budgetMs => getHaHomeProvider().restGet<HaEntityState[]>('/api/states', budgetMs),
-    catalog: budgetMs => getHaHomeProvider().readCatalog(budgetMs),
+    states: budgetMs => getHaHomeProvider().readVoiceStates(budgetMs),
+    lease: budgetMs => getHaHomeProvider().catalogLease(budgetMs),
   });
 }

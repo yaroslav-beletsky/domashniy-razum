@@ -61,7 +61,8 @@ const states = [
 const calls = [];
 const ha = getHaHomeProvider();
 ha.readCatalog = ha.readCatalogOnce = async () => catalog;
-ha.restGet = async () => states;
+ha.catalogLease = async () => ({ catalog: await ha.readCatalogOnce(), current: () => true });
+ha.readVoiceStates = async () => states;
 ha.call = async (entity, service, _data, opId) => {
   calls.push({ entity, service, opId });
   return { outcome: 'executed', reason: 'fresh_state_changed', operation_id: opId, ms: 1 };
@@ -250,9 +251,9 @@ test('household readings and climate telemetry use fast; privacy and equipment c
     add('climate.heating', 'Блок Альфа', 'climate0', 'off');
     add('switch.heating', 'Выключатель Бета', 'climate0', 'off');
     add('light.gamma', 'Лампа Гамма', 'climate0', 'off');
-    const saved = [ha.readCatalogOnce, ha.restGet];
+    const saved = [ha.readCatalogOnce, ha.readVoiceStates];
     ha.readCatalogOnce = async () => snapshot;
-    ha.restGet = async () => samples;
+    ha.readVoiceStates = async () => samples;
     try {
       for (const [q, entity, answer] of checks) {
         const r = await post(port, office, q);
@@ -270,15 +271,13 @@ test('household readings and climate telemetry use fast; privacy and equipment c
       for (const id of ['climate.heating', 'switch.heating', 'light.gamma']) {
         assert.equal(guardHome(id, 'turn_on', undefined, { state: 'off' }, undefined, snapshot.devices[0]), 'safety_denied', id);
       }
-    } finally { [ha.readCatalogOnce, ha.restGet] = saved; }
+    } finally { [ha.readCatalogOnce, ha.readVoiceStates] = saved; }
   });
   assert.deepEqual([calls.length, ocCalls], before);
 });
 
-for (const [source, method, knownCode] of [
-  ['catalog_ws', 'readCatalogOnce', 'ha_disconnected'],
-  ['states_rest', 'restGet', 'ha_connect_failed'],
-]) test(`${source}: retries only the failed read once and audits safe codes`, async () => {
+test('states_rest: retries only the failed read once and audits safe codes', async () => {
+  const [source, method, knownCode] = ['states_rest', 'readVoiceStates', 'ha_connect_failed'];
   const saved = ha[method];
   const device = '192.168.88.48-5555';
   const before = [calls.length, ocCalls];
@@ -314,6 +313,26 @@ for (const [source, method, knownCode] of [
   } finally { ha[method] = saved; }
 });
 
+test('catalog loss is audited once with a safe code, without retry or forwarding to the brain', async () => {
+  const saved = ha.catalogLease;
+  const before = ocCalls;
+  let attempts = 0;
+  try {
+    ha.catalogLease = async () => { attempts++; throw Error('ha_disconnected'); };
+    await withApp(async port => {
+      const r = await post(port, office, 'Какая температура?');
+      assert.equal(r.body.choices[0].message.content, 'Дом сейчас недоступен.');
+      const a = lastAudit('dispatch.turn', '192.168.88.48-5555');
+      const { ms, ...diagnostic } = a.ha_read[0];
+      assert.ok(ms >= 0);
+      assert.deepEqual(diagnostic, { source: 'catalog_ws', code: 'ha_disconnected', attempts: 1, failures: ['ha_disconnected'] });
+      assert.equal(a.entity_id, null);
+      assert.doesNotMatch(JSON.stringify(a), /Какая температура/);
+    });
+    assert.deepEqual([attempts, ocCalls], [1,before]);
+  } finally { ha.catalogLease = saved; }
+});
+
 test('a failed home write is never retried by the reader', async () => {
   const saved = ha.call;
   let writes = 0;
@@ -331,7 +350,7 @@ test('a failed home write is never retried by the reader', async () => {
 test('read budget and cancellation stop retries without surfacing raw errors', async () => {
   let time = 0;
   const controller = new AbortController();
-  const deps = { now: () => time, readBudgetMs: 200, catalog: async () => catalog, call: () => assert.fail('unexpected write') };
+  const deps = { now: () => time, readBudgetMs: 200, catalog: async () => ({ catalog, current: () => true }), call: () => assert.fail('unexpected write') };
   const expired = await dispatchHome('Какая температура?', 'Кабинет', { ...deps, states: async () => { time = 200; throw new Error('ha_timeout'); } });
   assert.equal(expired.reason, 'ha_unavailable');
   assert.deepEqual(expired.haRead.find(d => d.source === 'states_rest'), { source: 'states_rest', code: 'ha_budget', ms: 200, attempts: 1, failures: ['ha_timeout'] });

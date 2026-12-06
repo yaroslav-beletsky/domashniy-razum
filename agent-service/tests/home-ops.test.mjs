@@ -169,6 +169,8 @@ test('HaHomeProvider пишет операции в журнал каталог�
     fetch: async () => { throw new Error('unexpected REST'); }, log: nop,
   });
   p.readCatalog = async () => ({ areas: [], devices: [], entities: [{ entity_id: entity }] });
+  p.readCatalogOnce = p.readCatalog;
+  p.catalogLease = async () => ({ catalog: await p.readCatalog(), current: () => true });
   try {
     const r = await p.call(entity, 'turn_on', {}, 'ha-op-1', 1);
     assert.equal(r.outcome, 'executed');

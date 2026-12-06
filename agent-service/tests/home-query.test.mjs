@@ -61,6 +61,8 @@ const ENTITIES = [
   { entity_id: 'binary_sensor.motion_bed', device_id: 'dev_lustra_bed', area_id: 'gostinaya' },
   { entity_id: 'sensor.aqara_t', device_id: 'dev_sensor_kids' },
   { entity_id: 'sensor.aqara_h', device_id: 'dev_sensor_kids' },
+  { entity_id: 'sensor.co2_bed', device_id: null },
+  ...[1, 2, 3, 4, 5].map(i => ({ entity_id: `sensor.k_${i}`, device_id: null })),
   { entity_id: 'light.lamp_1', device_id: 'dev_lamp_1' },
   { entity_id: 'light.lamp_2', device_id: 'dev_lamp_2' },
   { entity_id: 'lock.door', device_id: 'dev_locked' },
@@ -194,6 +196,7 @@ haServer.on('upgrade', (req, socket, head) => {
       else send({ type: 'auth_ok', ha_version: 'test' });
       return;
     }
+    if (m.type === 'subscribe_events') return send({ id: m.id, type: 'result', success: true });
     const key = haMode === '500' ? undefined : LIST[m.type];
     send({ id: m.id, type: 'result', success: key !== undefined, ...(key ? { result: CATALOG[key] } : { error: { code: 'unknown_command', message: String(m.type) } }) });
   }, () => socket.end());
@@ -216,7 +219,7 @@ process.env.PERSONA_FILE = path.resolve('config/persona.home.yaml');
 const { db } = await import('../dist/db.js');
 const { hashStationKey } = await import('../dist/auth.js');
 const { HomeQuery, parseHomeQueryArgs, HOME_READ_DOMAINS, HOME_QUERY_DOMAINS, HOME_QUERY_MAX_STATES } = await import('../dist/home/query.js');
-const { HaHomeProvider, HA_READ_COMMANDS } = await import('../dist/home/ha.js');
+const { HaHomeProvider, HA_READ_COMMANDS, getHaHomeProvider } = await import('../dist/home/ha.js');
 const { guardHome } = await import('../dist/home/guard.js');
 const { registrySnapshot, executeToolCall, _setToolRegistryExecutorForTests } = await import('../dist/tools/registry.js');
 const { runOpenClawTurn } = await import('../dist/loop/brain.js');
@@ -229,14 +232,15 @@ function fakeHa() {
     if (failing.has('/api/states')) throw failError;
     return structuredClone(HA['/api/states']);
   };
-  const catalog = async (budget) => {
+  let snapshot;
+  const lease = async (budget) => {
     calls.push({ p: 'catalog', budget });
     if (failing.has('catalog')) throw failError;
-    return structuredClone(CATALOG);
+    return snapshot ??= { catalog: structuredClone(CATALOG), current: () => true };
   };
-  return { calls, states, catalog };
+  return { calls, states, lease };
 }
-const qOf = (f = fakeHa(), extra = {}) => new HomeQuery({ states: f.states, catalog: f.catalog, ...extra });
+const qOf = (f = fakeHa()) => new HomeQuery({ states: f.states, lease: f.lease });
 const cat = (calls) => calls.filter((c) => c.p === 'catalog').length;
 const sts = (calls) => calls.filter((c) => c.p === '/api/states').length;
 const names = (r) => JSON.parse(r.text).states?.map((s) => s.name);
@@ -244,11 +248,10 @@ const lastAudit = (event) => db.prepare('select meta from audit where event=? or
 
 // ---------- юнит-тесты HomeQuery ----------
 
-test('areas: комнаты с числом устройств; каталог кэшируется 15 с', async () => {
+test('areas: комнаты с числом устройств из подтверждённого каталога, без REST', async () => {
   failing.clear();
-  let now = 1_000_000;
   const f = fakeHa();
-  const q = qOf(f, { now: () => now });
+  const q = qOf(f);
   const r = await q.run({ what: 'areas' }, 4000);
   assert.equal(r.outcome, 'ok');
   const p = JSON.parse(r.text);
@@ -256,14 +259,7 @@ test('areas: комнаты с числом устройств; каталог �
   assert.equal(p.areas.find((a) => a.name === 'Спальня').devices, 3, 'отключённое устройство не считается');
   assert.equal(cat(f.calls), 1, 'каталог — одна загрузка');
   assert.equal(sts(f.calls), 0, 'для списка комнат состояния не нужны');
-  assert.ok(f.calls[0].budget > 0 && f.calls[0].budget <= 1500, 'каталог — укороченный бюджет');
-  await q.run({ what: 'areas' }, 4000);
-  now += 14_999;
-  await q.run({ what: 'devices', area: 'Спальня' }, 4000);
-  assert.equal(cat(f.calls), 1, 'внутри TTL каталог не перечитывается');
-  now += 1;
-  await q.run({ what: 'areas' }, 4000);
-  assert.equal(cat(f.calls), 2, 'после 15 с — свежий каталог');
+  assert.ok(f.calls[0].budget > 0 && f.calls[0].budget <= 4000);
 });
 
 test('state: фильтр по комнате и имени — свежие состояния, сокращённая нагрузка без attributes', async () => {
@@ -306,7 +302,7 @@ test('state: фильтр по комнате и имени — свежие с�
   const r2 = await q.run({ what: 'state', area: 'Спальня', name: 'температура' }, 4000);
   assert.equal(JSON.parse(r2.text).states.find((s) => s.name === 'Температура спальни').state, '19.9');
   assert.equal(sts(f.calls), statesBefore + 1, '/api/states перечитан');
-  assert.equal(cat(f.calls), catBefore, 'каталог из кэша');
+  assert.equal(cat(f.calls), catBefore + 1, 'поколение запрашивается для каждого чтения');
 });
 
 test('state: влажность в спальне; странно названный сенсор — имя как есть и значение', async () => {
@@ -447,9 +443,8 @@ test('home.query hides metadata and state of protected parents and private entit
     st('sensor.boiler_battery', '89', { friendly_name: 'Термостат батарейка', device_class: 'battery' }),
   ];
   const q = new HomeQuery({
-    requireCatalog: true,
     states: async () => rows,
-    catalog: async () => ({ areas: [], devices: [{ id: 'a', name: 'Машина' }, { id: 'b', name: 'Розетка' }, { id: 'c', name: 'Термостат' }], entities: rows.map((r, i) => ({ entity_id: r.entity_id, device_id: i === 0 || i === 2 ? 'a' : i === 5 ? 'c' : 'b' })) }),
+    lease: async () => ({ current: () => true, catalog: { areas: [], devices: [{ id: 'a', name: 'Машина' }, { id: 'b', name: 'Розетка' }, { id: 'c', name: 'Термостат' }], entities: rows.map((r, i) => ({ entity_id: r.entity_id, device_id: i === 0 || i === 2 ? 'a' : i === 5 ? 'c' : 'b' })) } }),
   });
   const state = await q.run({ what: 'state', name: '开关' }, 1000);
   assert.deepEqual(state.summary.entities, ['switch.house_load']);
@@ -460,27 +455,19 @@ test('home.query hides metadata and state of protected parents and private entit
   assert.doesNotMatch(listed.text, /Машина|vehicle|coordinate|presence/);
 });
 
-test('каталог недоступен: state работает по состояниям, areas/devices честно сообщают ошибку; сбой кэшируется на TTL', async () => {
-  let now = 5_000_000;
+test('без подтверждённого каталога ни один режим home.query не выдаёт данных и не запрашивает REST', async () => {
   const f = fakeHa();
-  const q = qOf(f, { now: () => now });
-  HA['/api/states'] = baseStates();
+  const q = qOf(f);
+  assert.equal((await q.run({ what: 'areas' }, 4000)).outcome, 'ok');
   failing.add('catalog');
-  const areas = await q.run({ what: 'areas' }, 4000);
-  assert.equal(areas.ok, false);
-  assert.equal(areas.outcome, 'unavailable');
-  assert.equal(areas.summary.reason, 'ha_connect_failed');
-  const s = await q.run({ what: 'state', name: 'влажность спальни' }, 4000);
-  assert.equal(s.outcome, 'ok', 'потеря каталога не ломает чтение состояний');
-  assert.equal(JSON.parse(s.text).states[0].name, 'Влажность спальни');
-  assert.equal(JSON.parse(s.text).states[0].area, null);
-  const d = await q.run({ what: 'devices', area: 'Спальня' }, 4000);
-  assert.equal(d.outcome, 'unavailable');
-  failing.clear();
-  const catBefore = cat(f.calls);
-  assert.equal((await q.run({ what: 'areas' }, 4000)).outcome, 'unavailable', 'сбой помнится до конца TTL');
-  assert.equal(cat(f.calls), catBefore);
-  now += 15_001;
+  try {
+    for (const what of ['areas', 'devices', 'state']) {
+      const r = await q.run({ what, area: 'Спальня' }, 4000);
+      assert.deepEqual([r.ok, r.outcome, r.summary.reason], [false, 'unavailable', 'ha_connect_failed']);
+      assert.doesNotMatch(r.text, /Спальня|states|devices|areas|candidates/);
+    }
+    assert.equal(sts(f.calls), 0);
+  } finally { failing.clear(); }
   assert.equal((await q.run({ what: 'areas' }, 4000)).outcome, 'ok');
 });
 
@@ -668,12 +655,11 @@ test('executeToolCall home.query: состояния по REST GET, катало
   const meta = lastAudit('tools.call');
   assert.match(meta, /"tool":"home\.query"/);
   assert.match(meta, /"what":"state"/);
-  assert.match(meta, /"area":"Спальня"/);
-  assert.match(meta, /"name":"влажность"/);
+  assert.doesNotMatch(meta, /Спальня|влажность/);
   assert.match(meta, /"outcome":"ok"/);
   assert.match(meta, /"entities":\["sensor\.hum_bed"\]/);
 
-  // По проводу: состояния — единственный REST GET; каталог — разовый сокет, только auth и list.
+  // По проводу: свежий REST GET; WS каталога подписывается перед загрузкой.
   const wire = haLog.slice(logStart);
   assert.deepEqual(wire.map((w) => w.url), ['/api/states']);
   for (const w of wire) {
@@ -682,7 +668,7 @@ test('executeToolCall home.query: состояния по REST GET, катало
     assert.equal(w.auth, 'Bearer test-ha-token', 'токен из файла HOME_HA_TOKEN_FILE');
   }
   const ws = wsLog.slice(wsStart);
-  assert.deepEqual(ws.map((m) => m.type), ['auth', ...HA_READ_COMMANDS]);
+  assert.deepEqual(ws.map((m) => m.type), ['auth', 'subscribe_events', 'subscribe_events', 'subscribe_events', ...HA_READ_COMMANDS]);
   assert.equal(ws[0].token_ok, true, 'токен из файла HOME_HA_TOKEN_FILE');
   assert.deepEqual(execCalls, [], 'Alfred/guardHome-исполнитель не участвовал');
 
@@ -714,7 +700,7 @@ test('executeToolCall home.query: состояния по REST GET, катало
   assert.equal(dry.outcome, 'ok');
   assert.equal(JSON.parse(dry.text).states[0].state, '44');
   for (const w of haLog.slice(logStart)) assert.equal(w.method, 'GET');
-  for (const m of wsLog.slice(wsStart)) assert.ok(m.type === 'auth' || HA_READ_COMMANDS.includes(m.type), m.type);
+  assert.equal(wsLog.length, wsStart + ws.length, 'повторные чтения не открывают каталог заново');
 });
 
 test('executeToolCall home.query: плохие аргументы → rejected без обращения к HA', async () => {
@@ -735,37 +721,33 @@ test('executeToolCall home.query: плохие аргументы → rejected �
   assert.match(lastAudit('tools.call'), /"outcome":"rejected"/);
 });
 
-test('restGet: только /api/states и только GET; ошибки — кодами ha_*', async () => {
+test('readVoiceStates: только точный GET /api/states; ошибки — кодами ha_*', async () => {
   const seen = [];
-  let reply = async () => Response.json({ ok: 1 });
+  let reply = async () => Response.json([]);
   const mk = (token = tokenFile) => new HaHomeProvider({ url: `http://127.0.0.1:${HA_PORT}`, tokenFile: token, budgetMs: 2000, fetch: async (url, opts) => { seen.push({ url: String(url), opts }); return reply(); } });
   const p = mk();
-  assert.deepEqual(await p.restGet('/api/states'), { ok: 1 });
+  assert.equal(p.restGet, undefined, 'низкоуровневый транспорт недоступен снаружи');
+  assert.deepEqual(await p.readVoiceStates(2000), []);
   assert.equal(seen.length, 1);
   assert.equal(seen[0].url, `http://127.0.0.1:${HA_PORT}/api/states`);
   assert.equal(seen[0].opts.method, 'GET');
   assert.equal(seen[0].opts.body, undefined);
   assert.equal(seen[0].opts.headers.Authorization, 'Bearer test-ha-token');
-  // Всё вне /api/states отклоняется до сети: сервисы, реестры (они — только по сокету), произвольные URL, обход через …
-  for (const bad of ['/api/states/../secrets', '/api/services/light/turn_on', '/api/config/entries', '/api/config/area_registry', '/api/config/device_registry', '/api/states/light.bed', '/config', '/api/', 'http://evil.example/api/states', '/api/config/device_registry/../auth', '']) {
-    await assert.rejects(p.restGet(bad), /ha_path_forbidden/, bad);
-  }
-  assert.equal(seen.length, 1, 'запрещённые пути не дошли до fetch');
   // Исходы HTTP.
   const cases = [
     [401, 'ha_unauthorized'], [403, 'ha_unauthorized'], [404, 'ha_request_failed'], [500, 'ha_request_failed'],
   ];
   for (const [status, code] of cases) {
     reply = async () => new Response('x', { status });
-    await assert.rejects(mk().restGet('/api/states'), (e) => e.message === code, String(status));
+    await assert.rejects(mk().readVoiceStates(2000), (e) => e.message === code, String(status));
   }
   reply = async () => { throw new DOMException('signal', 'TimeoutError'); };
-  await assert.rejects(mk().restGet('/api/states'), (e) => e.message === 'ha_timeout');
+  await assert.rejects(mk().readVoiceStates(2000), (e) => e.message === 'ha_timeout');
   reply = async () => { throw new TypeError('fetch failed'); };
-  await assert.rejects(mk().restGet('/api/states'), (e) => e.message === 'ha_connect_failed');
+  await assert.rejects(mk().readVoiceStates(2000), (e) => e.message === 'ha_connect_failed');
   // Пустой файл токена — до сети.
   const n = seen.length;
-  await assert.rejects(mk(EMPTY_TOKEN).restGet('/api/states'), (e) => e.message === 'ha_token_missing');
+  await assert.rejects(mk(EMPTY_TOKEN).readVoiceStates(2000), (e) => e.message === 'ha_token_missing');
   assert.equal(seen.length, n);
 });
 
@@ -864,7 +846,7 @@ test('маршрут: Альфред не справился → мозг → ho
   // По проводу к HA — только GET и read-only сокет; исполнитель Альфреда не звали.
   assert.ok(haLog.length > haStart);
   for (const w of haLog.slice(haStart)) assert.equal(w.method, 'GET', w.method);
-  for (const m of wsLog.slice(wsStart)) assert.ok(m.type === 'auth' || HA_READ_COMMANDS.includes(m.type), m.type);
+  assert.equal(wsLog.length, wsStart);
   assert.deepEqual(execCalls, []);
   // Аудит: вызов home.query и brain-ход с инструментом.
   assert.match(lastAudit('tools.call'), /"tool":"home\.query".*"outcome":"ok"/);
@@ -893,6 +875,7 @@ test('HA отвечает 401 или недоступен → home.query чес�
 });
 
 test.after(() => {
+  getHaHomeProvider().close();
   globalThis.fetch = realFetch;
   for (const s of upgraded) s.destroy();
   haServer.close();

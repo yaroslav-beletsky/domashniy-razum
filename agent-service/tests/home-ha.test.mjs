@@ -54,9 +54,11 @@ function fixture(mode = 'success', stationMode = () => 'live', attributes = {}, 
     auditStage: (_id, stage) => stages.push(stage),
     socket: url => { assert.equal(url, 'ws://ha.invalid:8123/api/websocket'); connects++; const s = new Socket(); sockets.push(s); queueMicrotask(() => s.message({ type: 'auth_required' })); return s; },
     fetch: async (url, opts) => {
-      assert.equal(new URL(url).pathname, '/api/states');
       assert.equal(opts.method, 'GET');
-      return Response.json([{ entity_id: entity, state: baseline }]);
+      const state = { entity_id: entity, state: baseline };
+      const path = new URL(url).pathname;
+      assert.ok(path === '/api/states' || path === `/api/states/${entity}`);
+      return Response.json(path === '/api/states' ? [state] : state);
     }, log: () => {} });
   return { p, denials, stages, payloads, sockets, count: () => sends, connects: () => connects, reads: () => reads, on: () => { baseline = 'on'; } };
 }
@@ -69,7 +71,7 @@ test('shadow and dry_run do not write; shadow can still read state', async () =>
     }
     assert.ok(f.connects() > 0, 'admission checks capabilities without writing');
     assert.equal((await f.p.readState(entity)).state, 'off');
-    assert.equal(f.reads(), 3);
+    assert.equal(f.reads(), 2);
     assert.equal(f.count(), 0);
     assert.deepEqual(f.denials, [1, 2].map(id => ({ id, reason: 'station_dry_run', execution: 'dry_run' })));
   } finally { f.p.close(); }
@@ -186,7 +188,9 @@ test('power-only lamp refuses brightness and color without sending a substitute 
 test('provider itself refuses both reads and writes for protected parent metadata', async () => {
   const f = fixture();
   try {
-    f.p.readCatalog = async () => ({ areas: [], devices: [{ id: 'vehicle', name: 'Машина' }], entities: [{ entity_id: entity, name: '开关', device_id: 'vehicle' }] });
+    const catalog = { areas: [], devices: [{ id: 'vehicle', name: 'Машина' }], entities: [{ entity_id: entity, name: '开关', device_id: 'vehicle' }] };
+    f.p.readCatalogOnce = async () => catalog;
+    f.p.catalogLease = async () => ({ catalog, current: () => true });
     assert.equal(await f.p.readState(entity), null);
     assert.equal((await f.p.call(entity, 'turn_on', undefined, 'car', 1)).reason, 'safety_denied');
     assert.equal(f.count(), 0);
@@ -242,17 +246,17 @@ test('stale and foreign state_changed cannot confirm', async () => {
   try { assert.equal((await f.p.call(entity, 'turn_on', {}, 'wrong', 1)).outcome, 'unconfirmed'); assert.equal(f.count(), 1); }
   finally { f.p.close(); }
 });
-test('disconnected state read uses only GET REST, unknown is null', async () => {
+test('direct state read with a valid catalog uses only targeted GET REST, unknown is null', async () => {
   let calls = 0;
   const p = new HaHomeProvider({ url: 'http://ha.invalid', tokenFile, budgetMs: 10, allow,
     socket: () => { throw new Error('offline'); }, log: () => {},
     fetch: async (url, opts) => {
-      calls++; assert.equal(opts.method, undefined);
+      calls++; assert.equal(opts.method, 'GET');
       assert.equal(new URL(url).pathname, '/api/states/light.test');
       return new Response(JSON.stringify({ entity_id: entity, state: 'off', last_updated: '2020-01-01T00:00:00Z' }));
     },
   });
-  p.readCatalog = async () => ({ areas: [], devices: [], entities: [{ entity_id: entity }] });
+  p.catalogLease = async () => ({ catalog: { areas: [], devices: [], entities: [{ entity_id: entity }] }, current: () => true });
   try { assert.equal((await p.readState(entity)).state, 'off'); assert.equal(await p.readState('lock.unknown'), null); assert.equal(calls, 1); }
   finally { p.close(); }
 });

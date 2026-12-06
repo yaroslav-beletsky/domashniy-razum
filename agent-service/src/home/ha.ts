@@ -4,6 +4,8 @@ import { audit, db } from '../db.js';
 import { guardHome, safetyDenied } from './guard.js';
 import { HomeOperations } from './ops.js';
 import type { HomeProvider, HomeResult, HomeState } from './types.js';
+import { HA_READ_COMMANDS, HaCatalogSync, verifiedCatalog } from './catalog-sync.js';
+export { HA_READ_COMMANDS } from './catalog-sync.js';
 
 export interface HomeSocket {
   send(data: string): void;
@@ -23,19 +25,17 @@ export interface HaOptions {
 }
 /** Путь, который home.query имеет право читать по REST (restGet): только состояния.
  *  Комнат и устройств в REST API HA нет (404) — они читаются по сокету, HA_READ_COMMANDS. */
-export const HA_READ_PATHS: ReadonlySet<string> = new Set(['/api/states']);
-/** Команды каталога, которые home.query имеет право читать по сокету (readCatalog):
- *  только list. Подписки на события и вызовы сервисов сюда не входят. */
-export const HA_READ_COMMANDS: readonly string[] = ['config/area_registry/list', 'config/device_registry/list', 'config/entity_registry/list'];
+const HA_READ_PATHS: ReadonlySet<string> = new Set(['/api/states']);
 export interface HaArea { area_id: string; name: string; aliases?: string[] }
 /** Устройство из реестра: список сущностей HA здесь не отдаёт — он в реестре сущностей (HaEntity). */
 export interface HaDevice { id: string; name?: string | null; name_by_user?: string | null; model?: string | null; manufacturer?: string | null; device_class?: string | null; area_id?: string | null; disabled_by?: unknown }
 /** Сущность из реестра: связь с устройством и комнатой. area_id сущности важнее area_id устройства. */
-export interface HaEntity { entity_id: string; device_id?: string | null; area_id?: string | null; disabled_by?: unknown; entity_category?: string | null; name?: string | null; original_name?: string | null; aliases?: (string | null)[]; device_class?: string | null; original_device_class?: string | null }
+export interface HaEntity { entity_id: string; id?: string; device_id?: string | null; area_id?: string | null; disabled_by?: unknown; entity_category?: string | null; name?: string | null; original_name?: string | null; aliases?: (string | null)[]; device_class?: string | null; original_device_class?: string | null }
 export interface HaCatalog { areas: HaArea[]; devices: HaDevice[]; entities: HaEntity[] }
 /** One persistent authenticated socket. Reads may retry; mutations NEVER replay. */
 export class HaHomeProvider implements HomeProvider {
   readonly operations: HomeOperations;
+  private readonly catalogSync: HaCatalogSync;
   private socket?: HomeSocket;
   private connecting?: Promise<void>;
   private ready = false;
@@ -46,7 +46,13 @@ export class HaHomeProvider implements HomeProvider {
   private pending = new Map<number, { resolve: (v: any) => void; reject: () => void }>();
   private listeners = new Set<(state: HomeState) => void>();
   private uncertain = new Map<string, { service: string; until: number }>();
-  constructor(private readonly options: HaOptions) { this.operations = new HomeOperations({ dir: options.opsDir, log: options.log }); }
+  constructor(private readonly options: HaOptions) {
+    this.operations = new HomeOperations({ dir: options.opsDir, log: options.log });
+    this.catalogSync = new HaCatalogSync({ socket: () => (options.socket ?? (url => new WebSocket(url)))(this.endpoint('/api/websocket').replace(/^http/, 'ws')),
+      token: () => this.token(), budgetMs: options.budgetMs, reconnectMs: options.reconnectMs });
+  }
+  startCatalog() { this.catalogSync.start(); }
+  catalogLease(budgetMs = this.options.budgetMs, signal?: AbortSignal) { return this.catalogSync.acquire(budgetMs, signal); }
   capabilities() { return { provider: 'ha' as const, entities: [], services: ['turn_on', 'turn_off', 'brightness', 'color'] }; }
   private token(): string {
     const token = fs.readFileSync(this.options.tokenFile, 'utf8').trim();
@@ -129,28 +135,23 @@ export class HaHomeProvider implements HomeProvider {
   }
   async readState(entityId: string): Promise<HomeState | null> {
     if (!/^[a-z_]+\.[a-z0-9_]+$/.test(entityId) || safetyDenied(entityId, undefined, undefined, undefined, 'read')) return null;
-    const catalog = await this.readCatalog().catch(() => null);
-    if (!catalog) return null;
-    const { entity, device } = homeMetadata(catalog, entityId);
-    if ((entity?.device_id && !device) || safetyDenied(entityId, entity, device, undefined, 'read')) return null;
-    const checked = (state?: HomeState) => state?.entity_id === entityId && !safetyDenied(entityId, entity, device, state, 'read') ? state : null;
     try {
-      await this.connect();
-      const states = await this.request({ type: 'get_states' }) as HomeState[];
-      return checked(states.find(s => s.entity_id === entityId));
-    } catch {
-      if (this.ready) return null;
-      // Only read-only REST fallback, never a service POST.
-      try {
-        const r = await (this.options.fetch ?? fetch)(this.endpoint(`/api/states/${encodeURIComponent(entityId)}`), { headers: { Authorization: `Bearer ${this.token()}` }, signal: AbortSignal.timeout(this.options.budgetMs) });
-        if (!r.ok) return null;
-        const state = await r.json() as HomeState;
-        return checked(state);
-      } catch { return null; }
-    }
+      const deadline = Date.now() + this.options.budgetMs;
+      const lease = await this.catalogLease();
+      const { entity, device } = homeMetadata(lease.catalog, entityId);
+      if (!lease.current() || !entity || entity.disabled_by || device?.disabled_by || (entity.device_id && !device) || safetyDenied(entityId, entity, device, undefined, 'read')) return null;
+      const left = deadline - Date.now();
+      if (left <= 0) return null;
+      const path = `/api/states/${encodeURIComponent(entityId)}`;
+      const r = await (this.options.fetch ?? fetch)(this.endpoint(path), { method: 'GET', headers: { Authorization: `Bearer ${this.token()}` }, signal: AbortSignal.timeout(left) });
+      if (!r.ok) return null;
+      const state = await r.json() as HomeState;
+      return Date.now() < deadline && lease.current() && state?.entity_id === entityId && typeof state.state === 'string' && !safetyDenied(entityId, entity, device, state, 'read')
+        ? { entity_id: state.entity_id, state: state.state, last_updated: state.last_updated } : null;
+    } catch { return null; }
   }
   /** Read-only REST GET (home.query): только /api/states, только GET, коды ошибок ha_*. */
-  async restGet<T = any>(path: string, budgetMs?: number, signal?: AbortSignal): Promise<T> {
+  async #restGet<T>(path: string, budgetMs?: number, signal?: AbortSignal): Promise<T> {
     if (!HA_READ_PATHS.has(path)) throw new Error('ha_path_forbidden');
     if (signal?.aborted) throw new Error('ha_cancelled');
     let token: string;
@@ -168,9 +169,30 @@ export class HaHomeProvider implements HomeProvider {
     try { return await r.json() as T; }
     catch (e) { throw new Error(e instanceof SyntaxError ? 'ha_invalid_response' : transportError(e)); }
   }
-  /** Каталог для home.query: реестры HA по разовому authenticated-сокету — только
-   *  auth и команды из HA_READ_COMMANDS; без подписок и вызовов сервисов, соединение
-   *  закрывается сразу. Постоянный сокет провайдера не трогает. Коды ошибок ha_*. */
+  /** Full REST is needed for name/class matching. Keep the upstream attribute bag here. */
+  async readVoiceStates(budgetMs: number, signal?: AbortSignal) {
+    const raw = await this.#restGet<unknown>('/api/states', budgetMs, signal);
+    if (!Array.isArray(raw)) throw new Error('ha_invalid_response');
+    const seen = new Set<string>();
+    return raw.map((state: unknown) => {
+      if (!state || typeof state !== 'object') throw new Error('ha_invalid_response');
+      const { entity_id, state: value, attributes } = state as Record<string, unknown>;
+      if (typeof entity_id !== 'string' || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(entity_id) || seen.has(entity_id) || typeof value !== 'string' ||
+          (attributes != null && (typeof attributes !== 'object' || Array.isArray(attributes)))) throw new Error('ha_invalid_response');
+      seen.add(entity_id);
+      const selected: Record<string, unknown> = {};
+      const a = attributes as Record<string, unknown> | undefined;
+      if (a) {
+        // Preserve the presence of coordinates and group membership, not their values.
+        for (const key of ['latitude', 'longitude', 'entity_id']) if (Object.hasOwn(a, key)) selected[key] = true;
+        for (const key of ['device_class', 'friendly_name', 'unit_of_measurement', 'battery', 'battery_level', 'current_temperature', 'temperature']) {
+          if (typeof a[key] === 'string' || typeof a[key] === 'number') selected[key] = a[key];
+        }
+      }
+      return { entity_id, state: value, attributes: selected };
+    });
+  }
+  /** One-shot catalog utility. Voice routes must obtain a catalog lease instead. */
   async readCatalog(budgetMs?: number): Promise<HaCatalog> {
     const deadline = Date.now() + Math.max(1, budgetMs ?? this.options.budgetMs);
     try { return await this.readCatalogOnce(Math.max(1, deadline - Date.now())); }
@@ -185,7 +207,7 @@ export class HaHomeProvider implements HomeProvider {
       }
     }
   }
-  /** One fresh socket per attempt. The voice dispatcher owns its retry budget. */
+  /** Independent fresh catalog for write admission; no service calls or subscriptions. */
   async readCatalogOnce(budgetMs: number, signal?: AbortSignal): Promise<HaCatalog> {
     if (signal?.aborted) throw new Error('ha_cancelled');
     let token: string;
@@ -205,6 +227,7 @@ export class HaHomeProvider implements HomeProvider {
       };
       const abort = () => finish('ha_cancelled');
       const send = (message: Record<string, unknown>): void => {
+        if (done) return;
         try { ws!.send(JSON.stringify(message)); } catch { finish('ha_connect_failed'); }
       };
       timer = setTimeout(() => finish('ha_timeout'), budgetMs);
@@ -213,17 +236,23 @@ export class HaHomeProvider implements HomeProvider {
       catch { finish('ha_connect_failed'); return; }
       const results: any[] = [];
       ws.addEventListener('message', event => {
+        if (done) return;
         let m: any;
-        try { m = JSON.parse(String(event.data)); } catch { return; }
+        try { m = JSON.parse(String(event.data)); } catch { return finish('ha_invalid_response'); }
+        if (!m || typeof m !== 'object' || Array.isArray(m)) return finish('ha_invalid_response');
         if (m.type === 'auth_required') send({ type: 'auth', access_token: token });
         else if (m.type === 'auth_invalid') finish('ha_unauthorized');
         else if (m.type === 'auth_ok') commands.forEach((type, id) => send({ id: id + 1, type }));
         else if (m.type === 'result') {
           const i = Number(m.id) - 1;
-          if (!(i >= 0 && i < commands.length)) return; // чужой id: ответа не ждём
+          if (!Number.isSafeInteger(i) || i < 0 || i >= commands.length) return;
+          if (results[i]) return finish('ha_invalid_response');
           if (m.success !== true || !Array.isArray(m.result)) return finish('ha_request_failed');
           results[i] = m.result;
-          if (commands.every((_, index) => Array.isArray(results[index]))) finish(null, { areas: results[0], devices: results[1], entities: results[2] });
+          if (commands.every((_, index) => Array.isArray(results[index]))) {
+            const catalog = verifiedCatalog(results);
+            if (catalog) finish(null, catalog); else finish('ha_invalid_response');
+          }
         }
       });
       ws.addEventListener('error', () => finish('ha_disconnected'));
@@ -244,7 +273,7 @@ export class HaHomeProvider implements HomeProvider {
     try { this.options.auditStationDenial?.(stationId, result); } catch { /* still denied */ }
     return result;
   }
-  call(entityId: string, service: string, value: unknown, opId: string, stationId: number | undefined, budgetMs = this.options.budgetMs, signal?: AbortSignal): Promise<HomeResult> {
+  call(entityId: string, service: string, value: unknown, opId: string, stationId: number | undefined, budgetMs = this.options.budgetMs, signal?: AbortSignal, targetCurrent?: () => boolean): Promise<HomeResult> {
     budgetMs = Math.max(1, Math.min(budgetMs, this.options.budgetMs));
     const stage = (phase: string, extra?: Record<string, unknown>) => {
       try { this.options.auditStage?.(stationId, { operation_id: opId, phase, action: service, entity: entityId, ...extra }); } catch { /* diagnostics cannot send a command */ }
@@ -279,7 +308,12 @@ export class HaHomeProvider implements HomeProvider {
         // Total budget includes connection, baseline and confirmation. On expiry no later send.
         const deadline = t0 + budgetMs;
         const work = async (): Promise<HomeResult> => {
-          const catalog = await this.readCatalog(budgetMs);
+          const generation = await this.catalogLease(budgetMs, signal);
+          if (!generation.current() || targetCurrent && !targetCurrent()) return result('unavailable', 'catalog_changed');
+          const left = deadline - Date.now();
+          if (left <= 0 || signal?.aborted) return result('unavailable', 'budget_before_send');
+          // A mutation never retries a service call or substitutes a cached catalog for this check.
+          const catalog = await this.readCatalogOnce(left, signal);
           const { entity, device } = homeMetadata(catalog, entityId);
           if (safetyDenied(entityId, entity, device)) return result('rejected', 'safety_denied');
           if (!entity || entity.disabled_by || device?.disabled_by || (entity.device_id && !device)) return result('rejected', 'not_found');
@@ -291,6 +325,16 @@ export class HaHomeProvider implements HomeProvider {
           if (typeof plan === 'string') return result('rejected', plan);
           if (!old || ['unavailable', 'unknown'].includes(old.state)) return result('unavailable', 'entity_unavailable');
           if (signal?.aborted || Date.now() >= deadline) return result('unavailable', 'budget_before_send');
+          if (!generation.current() || targetCurrent && !targetCurrent()) return result('unavailable', 'catalog_changed');
+          const synced = homeMetadata(generation.catalog, entityId);
+          if (!synced.entity || synced.entity.disabled_by || synced.device?.disabled_by || (synced.entity.device_id && !synced.device) ||
+              safetyDenied(entityId, synced.entity, synced.device, old)) return result('rejected', 'safety_denied');
+          const targetKey = (c: HaCatalog, e: HaEntity, d?: HaDevice) => {
+            const area = c.areas.find(a => a.area_id === (e.area_id || d?.area_id));
+            return JSON.stringify([e.id ?? null, e.device_id ?? null, e.area_id ?? null, e.name ?? null, e.original_name ?? null,
+              e.aliases ?? [], d?.area_id ?? null, d?.name ?? null, d?.name_by_user ?? null, area?.name ?? null, area?.aliases ?? []]);
+          };
+          if (targetKey(catalog, entity, device) !== targetKey(generation.catalog, synced.entity, synced.device)) return result('unavailable', 'catalog_changed');
           // Re-read synchronously after HA I/O; no await between this check and the write.
           const deniedAtSend = this.stationDenial(stationId, opId);
           if (deniedAtSend) { stage('guard_decided', { reason_code: deniedAtSend.reason }); return deniedAtSend; }
@@ -301,13 +345,14 @@ export class HaHomeProvider implements HomeProvider {
             return { outcome: 'rejected', reason, execution: trial ? 'dry_run' : 'none', operation_id: opId, ms: Date.now() - t0 };
           }
           stage('guard_decided', { reason_code: 'allowed' });
-          if (plan.matches(old)) return result('no_change', 'already_desired', old);
           if (signal?.aborted || Date.now() >= deadline) return result('unavailable', 'budget_before_send');
+          if (!generation.current() || targetCurrent && !targetCurrent()) return result('unavailable', 'catalog_changed');
+          if (plan.matches(old)) return result('no_change', 'already_desired', old);
           const sentAt = Date.now();
           const confirmation = new Promise<HomeState>(resolve => {
             listener = state => {
               const updated = Date.parse(state.last_updated);
-              if (state.entity_id === entityId && !safetyDenied(entityId, entity, device, state) && plan.matches(state) && updated >= sentAt && updated > Date.parse(old.last_updated)) resolve(state);
+              if (generation.current() && (!targetCurrent || targetCurrent()) && state.entity_id === entityId && !safetyDenied(entityId, entity, device, state) && plan.matches(state) && updated >= sentAt && updated > Date.parse(old.last_updated)) resolve(state);
             };
             this.listeners.add(listener);
           });
@@ -320,6 +365,7 @@ export class HaHomeProvider implements HomeProvider {
           void request.catch(() => {});
           if (!sent) return result('unavailable', 'transport_unavailable');
           const state = await confirmation;
+          if (!generation.current() || targetCurrent && !targetCurrent()) return result('unconfirmed', 'confirmation_timeout');
           stage('state_verified');
           return result('executed', 'fresh_state_changed', state);
         };
@@ -338,6 +384,7 @@ export class HaHomeProvider implements HomeProvider {
   }
   close(): void {
     this.closed = true;
+    this.catalogSync.close();
     if (this.retry) clearTimeout(this.retry);
     this.socket?.close();
     this.operations.close();
@@ -360,4 +407,8 @@ export function getHaHomeProvider(): HaHomeProvider {
     }, id),
     auditStage: (id, { phase, ...meta }) => audit(String(phase), meta, id),
   });
+}
+export function startHomeCatalog(): () => void {
+  if (config.homeHaUrl && config.homeHaTokenFile) getHaHomeProvider().startCatalog();
+  return () => shared?.close();
 }

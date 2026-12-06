@@ -23,7 +23,7 @@ const catalog = {
 function fixture(temp = '0') {
   const rows = catalog.entities.map(e => ({ entity_id: e.entity_id, state: e.entity_id === 'sensor.temp' ? temp : e.entity_id.startsWith('cover.') ? 'closed' : 'off', attributes: e.entity_id === 'sensor.temp' ? { device_class: 'temperature', unit_of_measurement: '°C' } : {} }));
   const calls = [];
-  return { calls, deps: { catalog: async () => catalog, states: async () => rows, call: async (...args) => { calls.push(args); return { outcome: 'executed', operation_id: args[2], reason: 'fresh_state_changed' }; } } };
+  return { calls, deps: { catalog: async () => ({ catalog, current: () => true }), states: async () => rows, call: async (...args) => { calls.push(args.slice(0, 4)); return { outcome: 'executed', operation_id: args[2], reason: 'fresh_state_changed' }; } } };
 }
 test('catalog ignores absent, empty and unrelated HOME_HA_ALLOW', async t => {
   const old = process.env.HOME_HA_ALLOW;

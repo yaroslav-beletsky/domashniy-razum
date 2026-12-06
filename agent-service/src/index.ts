@@ -8,6 +8,7 @@ import { startHealthLoop, closeAll } from "./mcp/pool.js";
 import { initOwnerMcp, closeOwnerConns } from "./mcp/owner-registry.js";
 import { startStationMonitor } from './notify/station-monitor.js';
 import { startYandexHouseholdCache } from './mcp/yandex-iot.js';
+import { startHomeCatalog } from './home/ha.js';
 
 assertBootConfig();
 loadSecrets();
@@ -17,6 +18,7 @@ assertDryRunRouteConfig();
 // Marker-only режим: те же требования fail-closed. Off — no-op.
 assertMarkerConfig();
 const stopHouseholdCache = config.quasarIotToken ? startYandexHouseholdCache() : () => {};
+const stopHomeCatalog = startHomeCatalog();
 
 const { voice, facade, admin } = createApps();
 const server = voice.listen(config.port, config.host, () => {
@@ -45,6 +47,7 @@ async function shutdown(sig: string) {
   facadeServer.close();
   adminServer.close();
   stopHouseholdCache();
+  stopHomeCatalog();
   await closeAll().catch(() => {});
   await closeOwnerConns().catch(() => {});
   process.exit(0);
